@@ -4,7 +4,7 @@ API do **Coletor de Pix** (serviço `pix-dashboard`) para agentes que cruzam os
 Pix recebidos com o xFood e com o CRM. Ela só **lê**: não grava, não confere,
 não apaga.
 
-Versão do servidor que implementa este contrato: `ocultar-2h-1` (aparece em
+Versão do servidor que implementa este contrato: `reenvio-antigo-1` (aparece em
 `GET /saude`, campo `versao`).
 
 ---

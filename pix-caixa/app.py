@@ -121,7 +121,7 @@ AGENTE_STATUS_PADRAO = ("ok", "sem_valor")
 # Marcador de build — serve pra provar qual versão do código está rodando
 # no container. Bumpar a cada deploy que precise ser verificado.
 # TEMPORÁRIO: remover junto com /saude/headers quando o 401 estiver resolvido.
-VERSAO = "ocultar-2h-1"
+VERSAO = "reenvio-antigo-1"
 
 
 def relogio() -> datetime:
@@ -170,7 +170,7 @@ CREATE TABLE IF NOT EXISTS pix (
     valor_centavos  INTEGER,
     pagador         TEXT,
     texto_bruto     TEXT NOT NULL,
-    status          TEXT NOT NULL,          -- ok | sem_valor | suspeito | ignorado
+    status          TEXT NOT NULL,          -- ok | sem_valor | suspeito | ignorado | antigo
     dedup_hash      TEXT NOT NULL UNIQUE,
     recebido_em     TEXT NOT NULL,
     conferido_em    TEXT,
@@ -261,8 +261,39 @@ def init_db():
     )
     con.execute("DELETE FROM heartbeat WHERE origem = 'email'")
     con.commit()
+    reclassificar_reenvios_antigos(con)
     con.close()
     log.info("banco pronto em %s", DB_PATH)
+
+
+def reclassificar_reenvios_antigos(con):
+    """Uma vez só: tira do painel e dos totais o que já entrou pelo bug da manhã.
+
+    Antes de e_reenvio_antigo existir, o comprovante de ontem reenviado entrava
+    como `ok` com o horário da chegada. Aqui ele vira `antigo` pela mesma regra
+    da ingestão, aplicada ao `recebido_em` gravado. Nada é apagado.
+
+    Roda uma vez por banco (chave em `manutencao`); com dois workers, o
+    INSERT OR IGNORE decide quem faz.
+    """
+    cur = con.execute(
+        "INSERT OR IGNORE INTO manutencao (chave, ultima_execucao) VALUES (?, ?)",
+        ("reclassifica_antigo_1", relogio().isoformat()),
+    )
+    if cur.rowcount == 0:
+        con.rollback()
+        return 0
+    ids = []
+    for pid, texto, recebido_em in con.execute(
+        "SELECT id, texto_bruto, recebido_em FROM pix WHERE status IN ('ok', 'sem_valor')"
+    ):
+        _, quando = ler_valor(texto or "")
+        if e_reenvio_antigo(quando, datetime.fromisoformat(recebido_em)):
+            ids.append(pid)
+    con.executemany("UPDATE pix SET status = 'antigo' WHERE id = ?", [(i,) for i in ids])
+    con.commit()
+    log.info("reenvios antigos reclassificados: %s linha(s) %s", len(ids), ids[:50])
+    return len(ids)
 
 
 # --------------------------------------------------------------------------
@@ -551,6 +582,75 @@ def ler_valor(bruto: str):
     return para_centavos(m.group("valor")), " ".join(quando.split()) if quando else None
 
 
+# --------------------------------------------------------------------------
+# E-mail velho reenviado — o "bug da manhã"
+#
+# O Gmail agrupa os comprovantes do Nubank numa CONVERSA só (mesmo remetente,
+# mesmo assunto). A ponte busca conversa sem etiqueta, e o primeiro Pix do dia
+# que cai numa conversa de ontem tira ela da etiqueta: a ponte reenvia a
+# conversa INTEIRA, os comprovantes de ontem junto. Até a versão
+# brand-refresh-1 o banco era apagado às 2h, a dedup não lembrava de nada, e
+# toda manhã os Pix de ontem voltavam pro painel com o horário da chegada —
+# vários "09:21" seguidos, somando no total do dia.
+#
+# A dedup sozinha não basta: ela falha se a linha original não existe mais
+# (retenção, banco restaurado) ou se a chave mudou (regex do nome mexido entre
+# versões). Por isso a regra abaixo, que olha a data que o PRÓPRIO e-mail
+# declara: comprovante de um dia da loja anterior ao atual, chegando com mais
+# de TOLERANCIA_ATRASO_MIN de atraso, não é Pix novo. Vira `antigo`: fica
+# gravado (história e dedup), mas fora do painel, dos totais e da API.
+#
+# A tolerância existe pro Pix das 01:58 que chega às 02:03: ele é do ciclo de
+# ontem, mas é dinheiro que ninguém conferiu ainda, e tem que aparecer.
+# --------------------------------------------------------------------------
+
+TOLERANCIA_ATRASO_MIN = 60
+
+_MESES = {
+    "jan": 1, "fev": 2, "feb": 2, "mar": 3, "abr": 4, "apr": 4, "mai": 5,
+    "may": 5, "jun": 6, "jul": 7, "ago": 8, "aug": 8, "set": 9, "sep": 9,
+    "out": 10, "oct": 10, "nov": 11, "dez": 12, "dec": 12,
+}
+_CARIMBO_PARTES = re.compile(
+    r"(?P<dia>\d{1,2})\s+(?P<mes>\w{3,})\s+[àa]s\s+(?P<h>\d{1,2}):(?P<m>\d{2})", re.I
+)
+
+
+def data_do_email(quando, referencia: datetime):
+    """"05 AGO às 18:51" -> datetime em São Paulo, ou None se não der pra ler.
+
+    O e-mail não traz o ano: vale o da `referencia` (o instante da chegada), e
+    se isso cair mais de um dia no futuro, é do ano anterior (Pix de 31/12
+    reenviado em janeiro).
+    """
+    if not quando:
+        return None
+    m = _CARIMBO_PARTES.search(quando)
+    if not m:
+        return None
+    mes = _MESES.get(m.group("mes")[:3].lower())
+    if not mes:
+        return None
+    ref = referencia.astimezone(TZ)
+    try:
+        dt = datetime(ref.year, mes, int(m.group("dia")),
+                      int(m.group("h")), int(m.group("m")), tzinfo=TZ)
+        if dt > ref + timedelta(days=1):
+            dt = dt.replace(year=ref.year - 1)
+    except ValueError:
+        return None
+    return dt
+
+
+def e_reenvio_antigo(quando, chegada: datetime) -> bool:
+    """True quando o comprovante é de um dia da loja que já passou."""
+    dt = data_do_email(quando, chegada)
+    if dt is None:
+        return False
+    return (ciclo_atual(dt) < ciclo_atual(chegada)
+            and chegada - dt > timedelta(minutes=TOLERANCIA_ATRASO_MIN))
+
+
 def e_nubank(bruto: str) -> bool:
     """Só é comprovante se os DOIS marcadores existirem — o promocional do
     próprio Nubank fala em Pix e transferência o tempo todo, e não pode virar
@@ -739,6 +839,12 @@ def ingest_pix():
     centavos, pagador, status, quando = parse(texto)
     agora = relogio()
 
+    # Comprovante de ontem reenviado (ver e_reenvio_antigo). A chave de dedup
+    # continua a de um Pix normal: se a linha original existir, cai no
+    # IntegrityError lá embaixo como sempre; se não existir, entra como
+    # `antigo` e nunca chega no painel.
+    antigo = status in ("ok", "sem_valor") and e_reenvio_antigo(quando, agora)
+
     # DEDUP — o e-mail do Nubank não traz identificador de transação nenhum, e a
     # chave é origem + valor + nome + horário. Decisão consciente, com o custo
     # anotado nos Limites do README: dois Pix do MESMO pagador, MESMO valor e
@@ -765,6 +871,8 @@ def ingest_pix():
     else:
         chave = f"raw|{origem}|{texto}"
     dedup = hashlib.sha256(chave.encode("utf-8")).hexdigest()
+    if antigo:
+        status = "antigo"
 
     # A chave de dedup acima foi calculada com o texto INTEIRO; o que muda aqui
     # é só o que fica gravado. Guardar menos não faz o mesmo e-mail entrar duas
@@ -802,6 +910,11 @@ def ingest_pix():
         ).fetchone()
         anterior = linha["status"] if linha else "ok"
 
+        # `antigo` responde como Pix já lançado: pra ponte, é caixa-enviado. O
+        # status cru mandaria a conversa pra caixa-revisar.
+        if anterior == "antigo":
+            return jsonify(status="duplicado", antigo=True), 200
+
         if anterior != "ok":
             log.info("[%s] reenvio de e-mail %s — continua fora do painel",
                      origem, anterior)
@@ -823,6 +936,11 @@ def ingest_pix():
     # normal da loja, senão vira alarme falso diário.
     registrar_ping(origem)
     log.info("pix %s | %s | %s | %s", origem, status, centavos, pagador)
+
+    if status == "antigo":
+        log.warning("reenvio de comprovante antigo fora do painel | %s | %s | %s | %s",
+                    origem, centavos, pagador, quando)
+        return jsonify(status="duplicado", antigo=True), 200
 
     if status == "ok":
         avisar_n8n({
@@ -1103,7 +1221,7 @@ def _texto_nao_reconhecidos(db) -> str:
     # importa saber: se ela disparar num dia sem Pix, a triagem é que errou.
     linhas = db.execute(
         """SELECT id, status, recebido_em, texto_bruto, origem FROM pix
-           WHERE status NOT IN ('ok', 'ignorado')
+           WHERE status NOT IN ('ok', 'ignorado', 'antigo')
            ORDER BY id DESC LIMIT 50"""
     ).fetchall()
     # Contagem do ruído POR LOJA: são duas caixas de e-mail independentes, e

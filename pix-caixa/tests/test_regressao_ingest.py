@@ -19,14 +19,15 @@ def test_ingestao_continua_igual(app_mod, client):
 
 def test_dedup_continua_igual(app_mod, client, relogio):
     from datetime import timedelta
-    assert ingerir(client, comprovante()).get_json()["status"] == "ok"
+    texto = comprovante()  # o MESMO e-mail, reenviado
+    assert ingerir(client, texto).get_json()["status"] == "ok"
     relogio.ir(relogio.agora + timedelta(minutes=3))  # reenvio minutos depois
-    assert ingerir(client, comprovante()).get_json() == {"status": "duplicado"}
+    assert ingerir(client, texto).get_json() == {"status": "duplicado"}
     # Mesma coisa na outra loja = outro Pix
-    assert ingerir(client, comprovante(), token="tok-royal").get_json()["status"] == "ok"
+    assert ingerir(client, texto, token="tok-royal").get_json()["status"] == "ok"
     assert contar(app_mod) == 2
 
 
 def test_saude_mostra_versao_nova(client, app_mod):
     d = client.get("/saude").get_json()
-    assert d["ok"] is True and d["versao"] == app_mod.VERSAO == "ocultar-2h-1"
+    assert d["ok"] is True and d["versao"] == app_mod.VERSAO == "reenvio-antigo-1"

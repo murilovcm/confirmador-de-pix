@@ -89,7 +89,19 @@ def dono(logado):
     return logado
 
 
-def comprovante(nome="ANA SOUZA", valor="12,34", quando="05 AGO às 18:51"):
+_MES = ["JAN", "FEV", "MAR", "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ"]
+
+
+def carimbo(momento):
+    """O carimbo que o Nubank põe no e-mail ("05 AGO às 18:51")."""
+    return f"{momento.day:02d} {_MES[momento.month - 1]} às {momento:%H:%M}"
+
+
+def comprovante(nome="ANA SOUZA", valor="12,34", quando=None):
+    # Sem `quando`, o e-mail é de AGORA (no relógio do teste): um carimbo fixo
+    # viraria comprovante velho assim que o relógio andasse — ver e_reenvio_antigo.
+    if quando is None:
+        quando = carimbo(pixapp.relogio())
     return (
         f"Você recebeu um Pix de {nome} e o valor já está disponível na sua "
         f"conta do Nubank.\nValor Recebido:\nR$ {valor}\n{quando}"

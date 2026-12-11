@@ -662,6 +662,20 @@ comprovante:
 | `suspeito` | Acertou **pelo menos um** dos três sinais | `caixa-revisar` | Não |
 | `ignorado` | Não acertou nenhum | `caixa-ruido` | Não |
 
+E um terceiro, para comprovante **reconhecido** que chegou fora de hora:
+
+| Status | Quando | Etiqueta | Aparece no painel |
+|---|---|---|---|
+| `antigo` | A data do e-mail é de um dia da loja anterior e ele chegou com mais de 1h de atraso | `caixa-enviado` (o servidor responde `duplicado`) | Não, nem nos totais |
+
+Ele existe por causa do "bug da manhã": o Gmail agrupa os comprovantes numa
+conversa só, o primeiro Pix do dia tira a conversa da etiqueta e a ponte
+reenvia a conversa inteira, inclusive os de ontem. Quando o banco ainda era
+apagado às 2h, eles voltavam ao painel como Pix novos, todos com o horário da
+chegada. Um Pix das 01:58 que chega às 02:03 não entra nessa regra e aparece
+normalmente. Na primeira subida da versão `reenvio-antigo-1`, as linhas que já
+tinham entrado assim são reclassificadas uma vez (nada é apagado).
+
 Os três sinais:
 
 1. a abertura — `recebeu um Pix de` / `recebeu uma transferência de`
