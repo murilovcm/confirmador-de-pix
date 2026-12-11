@@ -45,15 +45,19 @@
   /* Carimbo da loja. Duas contas Nubank caem na mesma lista, e sem isto nao ha
      como saber de qual delas e o dinheiro.
      A cor NUNCA carrega o significado sozinha — o nome esta sempre escrito.
-     Tablet de balcao pega reflexo, e nem todo mundo separa azul de violeta.
-     As cores sao frias de proposito: lime e "Pix novo", verde e ponte viva,
-     ambar e ponte velha, vermelho e alerta. Nenhuma delas podia ser reusada. */
+     Tablet de balcao pega reflexo, e nem todo mundo separa as cores.
+     Lime e "Pix novo", verde e ponte viva, ambar e ponte velha, vermelho e
+     alerta: nenhuma delas podia ser reusada.
+     A Royal e AMARELA por escolha do dono, mas um amarelo-limao claro e frio
+     (#FFE45C), de proposito longe do ambar #FFB020 (que puxa pro laranja e
+     quer dizer "ponte atrasada") e do lime #AEFF00 (que puxa pro verde). Se
+     um dia escurecer este amarelo, o badge passa a parecer aviso de ponte. */
   .loja{
     display:inline-block;margin-top:6px;padding:3px 9px;border-radius:6px;
     font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;
   }
   .loja.murilo-vaporstore{background:rgba(56,160,255,.16);color:#7FC4FF}
-  .loja.matheus-royal-podsilha{background:rgba(167,120,255,.16);color:#C3A6FF}
+  .loja.matheus-royal-podsilha{background:rgba(255,228,92,.14);color:#FFE45C}
   .hora{color:var(--txt2);font-size:12px;margin-top:6px;font-variant-numeric:tabular-nums}
   .btn{flex:none;background:var(--accent);color:var(--accent-esc);border:none;border-radius:9999px;padding:0 22px;height:48px;min-width:104px;font-size:15px;font-weight:700;cursor:pointer}
   .btn:active{transform:scale(.97)}
@@ -105,7 +109,7 @@
 </header>
 
 <ul id="lista"></ul>
-<div class="vazio" id="vazio" hidden>Nenhum Pix nas últimas 24 horas.</div>
+<div class="vazio" id="vazio" hidden>Nenhum Pix hoje.</div>
 
 <footer>
   Esta tela é ferramenta de conferência e pode ter um delay de até 3 minutos pra confirmar.<br>

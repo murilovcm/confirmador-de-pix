@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111418">
+<meta name="robots" content="noindex">
+<title>Caixa — Histórico</title>
+<style>
+  /* Mesmas variaveis do painel.html: area do dono, mesma casa. */
+  :root{
+    --bg:#111418; --surface:#1A1F27; --linha:#252B35;
+    --accent:#AEFF00; --accent-esc:#0D0D0D;
+    --txt:#FFFFFF; --txt2:#9BA3AF; --ambar:#FFB020;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:var(--bg);color:var(--txt);min-height:100dvh;
+    font:400 15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+    padding:0 20px 40px;max-width:980px;margin:0 auto;
+  }
+  header{padding:20px 0 0;border-bottom:1px solid var(--linha)}
+  h1{font-size:19px;font-weight:800;letter-spacing:-.3px}
+  .abas{display:flex;gap:4px;margin-top:14px;flex-wrap:wrap}
+  .abas a{color:var(--txt2);text-decoration:none;padding:10px 14px;border-bottom:2px solid transparent;font-size:14px}
+  .abas a.ativa{color:var(--txt);border-color:var(--accent);font-weight:700}
+  a{color:var(--txt2)}
+  section{margin-top:20px}
+  .nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .nav a.seta{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border:1px solid var(--linha);border-radius:9999px;text-decoration:none;color:var(--txt);font-size:18px}
+  .nav a.seta.off{opacity:.25;pointer-events:none}
+  .nav input[type=date]{background:var(--surface);border:1px solid var(--linha);border-radius:10px;color:var(--txt);padding:8px 10px;font-size:15px;color-scheme:dark}
+  .btn{background:var(--accent);color:var(--accent-esc);border:none;border-radius:9999px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;text-decoration:none;display:inline-block}
+  .btn.sec{background:none;color:var(--txt);border:1px solid var(--linha);font-weight:500}
+  .nota{color:var(--txt2);font-size:13px;margin-top:8px}
+  .nota.ambar{color:var(--ambar)}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:16px}
+  .card{background:var(--surface);border:1px solid var(--linha);border-radius:14px;padding:14px}
+  .card small{color:var(--txt2);font-size:12.5px;display:block}
+  .card b{font-size:21px;font-weight:800;letter-spacing:-.4px;display:block;margin-top:2px;font-variant-numeric:tabular-nums}
+  .card span{color:var(--txt2);font-size:12.5px}
+  table{width:100%;border-collapse:collapse;margin-top:18px;font-size:14px}
+  th{text-align:left;color:var(--txt2);font-weight:500;font-size:12.5px;padding:8px;border-bottom:1px solid var(--linha)}
+  td{padding:9px 8px;border-bottom:1px solid var(--linha);vertical-align:top}
+  td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  th.num{text-align:right}
+  .tab-wrap{overflow-x:auto}
+  .vazio{color:var(--txt2);padding:36px 0;text-align:center}
+  .pend{color:var(--ambar)}
+  pre{white-space:pre-wrap;word-break:break-word;font:13px/1.6 ui-monospace,monospace;background:var(--surface);border:1px solid var(--linha);border-radius:14px;padding:18px}
+  label{display:block;color:var(--txt2);font-size:13px;margin-top:12px}
+  .campo{width:100%;max-width:440px;background:var(--surface);border:1px solid var(--linha);border-radius:10px;color:var(--txt);padding:10px 12px;font-size:15px;margin-top:4px;color-scheme:dark}
+</style>
+</head>
+<body>
+<header>
+  <h1>Histórico — só o dono</h1>
+  <nav class="abas">
+    <a href="/brutos?aba=dia&dia={{ dia }}" class="{{ 'ativa' if aba == 'dia' }}">Pix por dia</a>
+    <a href="/brutos?aba=naorec" class="{{ 'ativa' if aba == 'naorec' }}">Não reconhecidos</a>
+    <a href="/brutos?aba=api&dia={{ dia }}" class="{{ 'ativa' if aba == 'api' }}">Testar API</a>
+    <a href="/" style="margin-left:auto">← Painel</a>
+  </nav>
+</header>
+
+{% if aba == 'dia' %}
+<section>
+  <form class="nav" method="get" action="/brutos">
+    <input type="hidden" name="aba" value="dia">
+    <a class="seta" href="/brutos?aba=dia&dia={{ anterior }}" aria-label="Dia anterior">←</a>
+    <input type="date" name="dia" value="{{ dia }}" onchange="this.form.submit()">
+    <a class="seta {{ 'off' if not seguinte }}" href="{% if seguinte %}/brutos?aba=dia&dia={{ seguinte }}{% else %}#{% endif %}" aria-label="Dia seguinte">→</a>
+    <a class="btn" href="/brutos/csv?dia={{ dia }}">Baixar CSV</a>
+  </form>
+  <p class="nota">
+    Dia da loja {{ dia_txt }}: das {{ hora_corte }} até {{ hora_corte }} do dia seguinte (São Paulo).
+    {% if aberto %}<span class="ambar">Ciclo em andamento: ainda não fechou.</span>{% endif %}
+  </p>
+
+  <div class="cards">
+    <div class="card"><small>Total do dia</small><b>R$ {{ resumo.soma_txt }}</b><span>{{ resumo.qtd }} Pix</span></div>
+    {% for l in resumo.por_loja %}
+    <div class="card"><small>{{ l.nome }}</small><b>R$ {{ l.soma_txt }}</b><span>{{ l.qtd }} Pix{% if l.sem_valor %} · {{ l.sem_valor }} sem valor lido{% endif %}</span></div>
+    {% endfor %}
+    <div class="card"><small>Sem conferir</small><b class="{{ 'pend' if resumo.sem_conferir }}">{{ resumo.sem_conferir }}</b><span>de {{ resumo.qtd }}</span></div>
+  </div>
+  {% if resumo.outros %}
+  <p class="nota">
+    Fora da lista:
+    {% for st, n in resumo.outros.items() %}{{ n }} {{ {'suspeito':'suspeitos','ignorado':'comunicações comuns do Nubank'}.get(st, st) }}{{ ', ' if not loop.last }}{% endfor %}
+    neste dia.{% if resumo.outros.get('suspeito') %} Os suspeitos estão em <a href="/brutos?aba=naorec">Não reconhecidos</a>.{% endif %}
+  </p>
+  {% endif %}
+
+  {% if resumo.pix %}
+  <div class="tab-wrap">
+  <table>
+    <thead><tr><th>Hora</th><th>Loja</th><th class="num">Valor</th><th>Pagador</th><th>Status</th><th>Conferido às</th></tr></thead>
+    <tbody>
+    {% for p in resumo.pix %}
+      <tr>
+        <td>{{ p.hora }}{% if p.data != resumo.pix[0].data %} <small style="color:var(--txt2)">{{ p.data }}</small>{% endif %}</td>
+        <td>{{ p.loja }}</td>
+        <td class="num">{{ ('R$ ' ~ p.valor) if p.valor else 'não lido' }}</td>
+        <td>{{ p.pagador }}</td>
+        <td>{{ p.status }}</td>
+        <td class="{{ 'pend' if not p.conferido }}">{{ p.conferido or 'não conferido' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <div class="vazio">Nenhum Pix neste dia.</div>
+  {% endif %}
+</section>
+
+{% elif aba == 'naorec' %}
+<section>
+  <pre>{{ nao_reconhecidos }}</pre>
+</section>
+
+{% else %}
+<section>
+  <p class="nota">
+    Chama a API dos agentes daqui mesmo, sem terminal. Cole o <b>AGENTE_PIX_TOKEN</b>
+    que está no EasyPanel. O token fica só nesta página: não é salvo e some ao recarregar.
+  </p>
+  {% if not api_ligada %}
+  <p class="nota ambar">A API está desligada: AGENTE_PIX_TOKEN vazio no EasyPanel (ou igual ao token de uma ponte). Ela responde 404.</p>
+  {% endif %}
+  <form id="formApi" autocomplete="off">
+    <label>Token
+      <input class="campo" type="password" id="tok" autocomplete="off" spellcheck="false">
+    </label>
+    <label>Dia (vazio = último ciclo fechado)
+      <input class="campo" type="date" id="apiDia" value="{{ dia }}">
+    </label>
+    <p style="margin-top:14px">
+      <button class="btn" type="submit">Chamar a API</button>
+      <button class="btn sec" type="button" id="semToken">Testar sem token (deve dar 401)</button>
+    </p>
+  </form>
+  <p class="nota" id="apiStatus"></p>
+  <pre id="apiSaida" hidden></pre>
+</section>
+<script>
+// textContent, nunca innerHTML: a resposta traz nome de pagador, que vem de e-mail.
+const saida = document.getElementById('apiSaida');
+const st = document.getElementById('apiStatus');
+async function chama(token){
+  const dia = document.getElementById('apiDia').value;
+  const url = '/api/agente/pix' + (dia ? '?dia=' + encodeURIComponent(dia) : '');
+  const headers = token ? {'Authorization': 'Bearer ' + token} : {};
+  st.textContent = 'Chamando ' + url + '…';
+  try {
+    const r = await fetch(url, {headers, credentials:'omit', cache:'no-store'});
+    const txt = await r.text();
+    let bonito = txt;
+    try { bonito = JSON.stringify(JSON.parse(txt), null, 2); } catch {}
+    st.textContent = 'HTTP ' + r.status + ' — ' + ({200:'funcionou',401:'token recusado',404:'API desligada',400:'pedido inválido'}[r.status] || '');
+    saida.hidden = false;
+    saida.textContent = bonito;
+  } catch(e){
+    st.textContent = 'Falhou: ' + e;
+  }
+}
+document.getElementById('formApi').onsubmit = ev => {
+  ev.preventDefault();
+  chama(document.getElementById('tok').value.trim());
+};
+document.getElementById('semToken').onclick = () => chama('');
+</script>
+{% endif %}
+</body>
+</html>

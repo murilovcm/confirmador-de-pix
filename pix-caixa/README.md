@@ -64,7 +64,14 @@ N8N_WEBHOOK_URL=<opcional, só pra repassar o Pix adiante — pode deixar vazio>
 DB_PATH=/data/pix.db
 LIMITE_HEARTBEAT_MIN=60
 HORA_LIMPEZA=2
+RETENCAO_DIAS=90
+RETENCAO_IGNORADO_DIAS=7
+AGENTE_PIX_TOKEN=<opcional — liga a API dos agentes; veja a seção 8>
 ```
+
+`HORA_LIMPEZA` manteve o nome de quando a esta hora o histórico era apagado.
+Hoje ela marca a **virada do dia da loja** (o painel zera) e a hora da
+retenção. Veja a seção 8.
 
 **Um token por loja, e não por acaso: o token é o que diz de qual loja veio o
 Pix.** Veja *Duas lojas, um painel* na seção 4.7. Se você tem uma loja só, deixe
@@ -228,8 +235,9 @@ lugar pra olhar quando algo parar.
 
 Manda R$ 0,01 de outra conta pro seu Nubank. Em até um minuto o painel apita.
 
-Se aparecer "Valor não lido", o texto cru está em `/brutos` — é de lá que sai o
-ajuste do regex, e **no mesmo dia**, porque às 2h ele é apagado.
+Se aparecer "Valor não lido", o texto cru está em `/brutos`, na aba *Não
+reconhecidos*, e é de lá que sai o ajuste do regex. Ele fica guardado pelos
+`RETENCAO_DIAS` (90 por padrão), então não precisa correr antes das 2h.
 
 ### 4.7. Duas lojas, um painel
 
@@ -400,8 +408,10 @@ impede o Pix de ser gravado nem atrasa a resposta.
 
 | Rota | O que é |
 |---|---|
-| `/` | Painel (exige senha) |
-| `/brutos` | E-mails não reconhecidos — exige a senha do painel **e** a `SENHA_BRUTOS` |
+| `/` | Painel (exige senha). Só o dia da loja corrente |
+| `/brutos` | Área do dono: *Pix por dia* (histórico), *Não reconhecidos* e *Testar API*. Exige a senha do painel **e** a `SENHA_BRUTOS` |
+| `/brutos/csv?dia=AAAA-MM-DD` | CSV de um dia, pro Excel. Mesmas duas senhas |
+| `/api/agente/pix` | API dos agentes, somente leitura (`AGENTE_PIX_TOKEN`). Contrato em `CONTRATO_PIX_AGENTE.md` |
 | `/saude` | Healthcheck, sem autenticação |
 | `/ingest/pix` | POST do Apps Script (exige token) |
 | `/ingest/ping` | Heartbeat (exige token) |
@@ -485,32 +495,127 @@ depender de alguém testar.
 
 ---
 
-## 8. Limpeza automática às 2h
+## 8. Às 2h o painel zera, e nada é apagado
 
-Todo dia às **2h da manhã** — loja fechada, sem pedido em voo — a tabela `pix` é
-esvaziada por inteiro: recebimentos confirmados **e** e-mails não reconhecidos.
-O `texto_bruto` dos não reconhecidos carrega nome e valor de cliente, então meia
-limpeza não seria limpeza.
+### O dia da loja
 
-Depois do `DELETE` roda um `VACUUM`: sem ele as páginas liberadas continuariam
-legíveis dentro do arquivo `.db`.
+O "dia" deste sistema vai das **02:00 às 01:59** do dia seguinte, no horário de
+São Paulo. 01:30 de terça ainda é o expediente de segunda. Tudo que fala em dia
+(painel, `/brutos`, API dos agentes, retenção) usa a mesma regra: `ciclo_atual`,
+`inicio_ciclo` e `fim_ciclo` no `app.py`.
 
-**O que isso te custa:** você perde o material de calibrar regex do dia
-anterior. Se aparecer um formato novo de e-mail, copie o texto de `/brutos`
-**no mesmo dia** — às 2h ele vai embora.
+### O que acontece às 2h
 
-O `heartbeat` sobrevive à limpeza. Ele é status da ponte, não dado de cliente, e
-zerá-lo faria o painel abrir toda manhã dizendo "há mais de um dia" sem motivo.
+**O painel comum zera sozinho.** O `/api/pix` só devolve Pix do ciclo atual,
+então às 02:00 a lista dos tablets fica vazia sem apagar nada. O
+`/api/conferir` também só aceita Pix do ciclo atual: um Pix de ontem dá 404, e
+ninguém confere Pix velho pelo tablet.
 
-Se o container estiver fora do ar às 2h, a limpeza roda assim que ele subir —
-não é pulada em silêncio. Rodando com dois workers do gunicorn, só um apaga: o
-outro perde a corrida pelo marcador e não faz nada.
+**Os dados continuam no banco.** Até a versão `brand-refresh-1`, às 2h a
+tabela era esvaziada inteira (`DELETE FROM pix` + `VACUUM`), e o dia sumia.
+Agora o dia anterior fica disponível para:
 
-Pra conferir que está ativo, o log do container mostra:
+- **o dono**, no `/brutos` (aba *Pix por dia*), atrás da `SENHA_BRUTOS`;
+- **os agentes**, pela API somente leitura (veja abaixo).
+
+Funcionário e tablet **não** veem o histórico: a sessão do painel não abre o
+`/brutos` sem a segunda senha, e o `/api/pix` não aceita dia nenhum além do
+corrente.
+
+### Retenção
+
+O que roda às 2h agora é a **retenção**, que apaga só o que passou do prazo,
+contado em ciclos:
+
+| Variável | Padrão | Vale para |
+|---|---|---|
+| `RETENCAO_DIAS` | `90` | todas as linhas. `0` = guardar para sempre |
+| `RETENCAO_IGNORADO_DIAS` | `7` | só `ignorado` (comunicação comum do Nubank, sem texto guardado). `0` = guardar para sempre |
+
+Com 90, ficam o ciclo atual e os 90 anteriores inteiros, e o 91º anterior sai
+de uma vez às 2h. Valor inválido ou negativo vira **guardar para sempre**, com
+erro no log: numa variável que decide o que se apaga, um erro de digitação não
+pode virar "apagar tudo".
+
+Quando apaga alguma coisa, roda `VACUUM`: sem ele as páginas liberadas
+continuariam legíveis dentro do `.db`.
+
+O `heartbeat` nunca entra na retenção. Ele é status da ponte, não dado de
+cliente.
+
+Se o container estiver fora do ar às 2h, a retenção roda assim que ele subir.
+Com dois workers do gunicorn, só um roda: o outro perde a corrida pelo marcador
+`limpeza_pix` (o `UPDATE` condicional na tabela `manutencao`) e não faz nada.
+Deploy no meio do dia não dispara retenção.
+
+O log do container mostra:
 
 ```
-limpeza do ciclo 2026-07-28: 37 registros apagados
+retenção do ciclo 2026-12-11: 0 registros apagados (ciclos antes de 2026-09-12), 14 ignorados apagados (antes de 2026-12-04)
 ```
+
+**O que isso muda na privacidade:** antes, nome e valor de cliente sumiam do
+servidor toda madrugada. Agora ficam pelos `RETENCAO_DIAS`, inclusive o texto
+bruto dos e-mails `ok`, `sem_valor` e `suspeito`. O `ignorado` continua sem
+texto guardado. Quem chega nesses dados é só quem tem a `SENHA_BRUTOS` ou um
+token de agente. Se quiser encurtar, baixe o `RETENCAO_DIAS`.
+
+### /brutos: a área do dono
+
+Login do painel **e** `SENHA_BRUTOS`, valendo 15 minutos. Três abas:
+
+- **Pix por dia** (abre por padrão, no ciclo que acabou de fechar). Tem seletor
+  de dia com ← →, total por loja e geral, quantos ficaram sem conferir, e a
+  tabela com hora, loja, valor, pagador, status e "conferido às". Mostra só
+  `ok` e `sem_valor`; suspeitos e ruído aparecem só como contagem. O botão
+  **Baixar CSV** gera um arquivo que o Excel abre com acento certo (UTF-8 com
+  BOM, separador `;`). Nome de pagador que começa com `=`, `+`, `-` ou `@` sai
+  com apóstrofo na frente, para o Excel não executar como fórmula.
+- **Não reconhecidos**: o conteúdo do `/brutos` de antes. Os 50 suspeitos e sem
+  valor mais recentes, com texto bruto e o ciclo de cada um. A contagem do
+  ruído por loja é **do ciclo atual**, como antes, e logo abaixo vem o total
+  guardado (últimos `RETENCAO_IGNORADO_DIAS`).
+- **Testar API**: chama a API dos agentes com um token que você cola na hora.
+  O token não é salvo e some ao recarregar. Serve para testar sem terminal.
+
+Tudo que vem de e-mail é escapado.
+
+### API dos agentes
+
+Os agentes cruzam os Pix do dia com o xFood e com o CRM toda madrugada. A rota é
+`GET /api/agente/pix`, somente leitura, e o contrato completo para quem integra
+está em **`CONTRATO_PIX_AGENTE.md`**.
+
+- **Token próprio**, `AGENTE_PIX_TOKEN`. Vazio = API desligada (404).
+- Só `Authorization: Bearer`, pelo mesmo motivo do `/ingest`: o Traefik derruba
+  header próprio.
+- O token dos agentes **não** abre `/ingest`, painel nem conferência. Os tokens
+  das pontes **não** abrem a API. Não é cuidado, é construção: são funções de
+  checagem diferentes, cada uma conhecendo só os próprios tokens.
+- Se o `AGENTE_PIX_TOKEN` for igual a um token de ponte, a API fica desligada e
+  o log acusa. Token repetido faria a chave de leitura também gravar Pix.
+- Sem `dia`, vem o **último ciclo fechado**, que é o que conferência e
+  fechamento usam. Com `dia` pode vir o ciclo de hoje, marcado
+  `"fechado": false`. Intervalo `de`/`ate` de até 31 ciclos, e acima de 2.000
+  linhas responde 400.
+- **Nunca** devolve `texto_bruto` nem `dedup_hash`.
+- Cada acesso fica no log (rota, período, status, quantidade de linhas), sem o
+  token.
+
+Gere o token com o mesmo comando da seção 1, e guarde só no EasyPanel e na
+configuração do agente.
+
+**Quando o CRM entrar**, ele vai precisar de um token próprio, para dar para
+revogar um sem derrubar o outro. É uma variável nova lida pelo `_token_agente`,
+que hoje conhece um token só.
+
+### Como voltar atrás
+
+O banco não mudou de forma: nenhuma coluna nova, só o índice
+`idx_pix_status_recebido`, e índice não carrega dado. Fazer deploy do commit
+anterior funciona com o mesmo `/data/pix.db`. A única diferença é que, às 2h
+seguintes, o código antigo vai **apagar tudo** que estiver guardado, inclusive o
+histórico acumulado por esta versão.
 
 ---
 
@@ -684,7 +789,8 @@ O custo dessa escolha está nos *Limites conhecidos*, e é real. Leia.
 
 ### Quando o Nubank mudar o texto
 
-1. Copia o texto cru de `/brutos` **no mesmo dia** (às 2h ele some). Se o e-mail
+1. Copia o texto cru de `/brutos`, aba *Não reconhecidos* (fica guardado pelos
+   `RETENCAO_DIAS`). Se o e-mail
    não estiver lá, procura `label:caixa-ruido` no Gmail — a triagem pode ter
    errado a gaveta, e o texto do que vira ruído não é guardado no servidor
 2. Ajusta o regex correspondente no `app.py` — os nomes começam com `NUBANK_`
@@ -829,6 +935,7 @@ conferência cruzada tem que sair junto**, senão o balcão fica com um alarme d
 
 **Conferência diária, agora com dois extratos.** No fechamento, cruza o extrato
 de **cada** conta Nubank com o que passou pelo painel — é o que pega qualquer
-Pix que uma das pontes perdeu. Faça isso **antes das 2h**: o painel não mostra
-somatório e o histórico das duas lojas é apagado junto na virada, então os
-extratos são a única fonte no dia seguinte.
+Pix que uma das pontes perdeu. O painel do balcão zera às 2h, mas o dia
+continua no `/brutos` (aba *Pix por dia*, com total por loja e CSV) e na API dos
+agentes, que fazem esse cruzamento de madrugada. O extrato continua sendo a
+fonte de verdade: o coletor só sabe o que conseguiu ler dos e-mails.

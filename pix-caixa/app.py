@@ -18,22 +18,26 @@ risco, não conveniência. Estão no histórico do git se um dia voltarem.
 Não compartilha código nem banco com a royal-loja.
 """
 
+import csv
 import hashlib
 import hmac
+import io
 import logging
 import os
 import re
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from html import escape
 
 import requests
 from flask import (
-    Flask, g, jsonify, redirect, render_template, request, session, url_for
+    Flask, Response, g, jsonify, redirect, render_template, request, session,
+    url_for
 )
+from markupsafe import Markup
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("pix-caixa")
@@ -96,16 +100,64 @@ def nome_origem(codigo: str) -> str:
     vez de vazio: linha sem carimbo é pior que linha com carimbo feio."""
     return ORIGENS.get(codigo, {}).get("nome") or codigo or "?"
 
-# Hora em que o histórico é apagado. A loja já fechou, não há pedido em voo.
+# Hora em que o dia da loja vira. A loja já fechou, não há pedido em voo.
+# O nome ficou de quando a esta hora o histórico era APAGADO; hoje ela só marca
+# a virada do ciclo (o painel zera sozinho) e a hora da retenção. Ver
+# "Ciclo da loja" mais abaixo. O nome não muda porque já está no EasyPanel.
 HORA_LIMPEZA = int(os.environ.get("HORA_LIMPEZA", "2"))
 
 # Quanto tempo o desbloqueio de /brutos vale antes de pedir a senha de novo.
 VALIDADE_BRUTOS_MIN = 15
 
+# Teto da API dos agentes. Um dia cabe com folga numa resposta só; passar
+# disto quer dizer que o pedido foi largo demais, não que falta paginação.
+AGENTE_MAX_CICLOS = 31
+AGENTE_MAX_LINHAS = 2000
+# O que a API aceita em `status=`. `ignorado` fica de fora: é a correspondência
+# comum do banco, sem texto guardado, e não tem nada que um agente precise.
+AGENTE_STATUS_PERMITIDOS = ("ok", "sem_valor", "suspeito")
+AGENTE_STATUS_PADRAO = ("ok", "sem_valor")
+
 # Marcador de build — serve pra provar qual versão do código está rodando
 # no container. Bumpar a cada deploy que precise ser verificado.
 # TEMPORÁRIO: remover junto com /saude/headers quando o 401 estiver resolvido.
-VERSAO = "brand-refresh-1"
+VERSAO = "ocultar-2h-1"
+
+
+def relogio() -> datetime:
+    """O relógio do serviço, num lugar só.
+
+    Tudo que pergunta "que horas são" passa por aqui — os testes trocam esta
+    função para viver às 01:59 e às 02:00 sem esperar a madrugada."""
+    return datetime.now(TZ)
+
+
+def _int_env(nome: str, padrao: int) -> int:
+    """Lê um número de dias do ambiente, NA HORA, e nunca derruba o serviço.
+
+    Valor inválido ou negativo vira 0 = guardar para sempre, com erro no log.
+    É o lado seguro pra errar numa variável que decide o que se apaga: um
+    `RETENCAO_DIAS=9O` digitado errado não pode virar "apagar tudo"."""
+    bruto = os.environ.get(nome, "").strip()
+    if not bruto:
+        return padrao
+    try:
+        n = int(bruto)
+    except ValueError:
+        log.error("%s=%r inválido — guardando para sempre até corrigir", nome, bruto)
+        return 0
+    if n < 0:
+        log.error("%s=%r negativo — guardando para sempre até corrigir", nome, bruto)
+        return 0
+    return n
+
+
+def retencao_dias() -> int:
+    return _int_env("RETENCAO_DIAS", 90)
+
+
+def retencao_ignorado_dias() -> int:
+    return _int_env("RETENCAO_IGNORADO_DIAS", 7)
 
 
 # --------------------------------------------------------------------------
@@ -129,6 +181,10 @@ CREATE TABLE IF NOT EXISTS pix (
 );
 CREATE INDEX IF NOT EXISTS idx_pix_recebido_em ON pix(recebido_em DESC);
 CREATE INDEX IF NOT EXISTS idx_pix_status ON pix(status);
+-- Para as consultas por ciclo (painel, /brutos, API dos agentes) depois que o
+-- banco passou a guardar meses em vez de um dia. Só índice: nenhuma coluna
+-- muda, e apagar o índice não perde dado nenhum.
+CREATE INDEX IF NOT EXISTS idx_pix_status_recebido ON pix(status, recebido_em);
 
 CREATE TABLE IF NOT EXISTS heartbeat (
     origem      TEXT PRIMARY KEY,
@@ -210,33 +266,85 @@ def init_db():
 
 
 # --------------------------------------------------------------------------
-# Limpeza automática do histórico
+# Ciclo da loja e retenção
 #
-# Todo dia às HORA_LIMPEZA a tabela `pix` é esvaziada por completo — os
-# recebimentos e também as notificações não reconhecidas, que carregam nome e
-# valor no texto bruto. O `heartbeat` sobrevive: é status da ponte, não dado de
-# cliente, e zerá-lo faria o painel acusar "ponte offline" sem motivo.
+# O DIA DA LOJA NÃO É O DIA DO CALENDÁRIO. Ele vai das HORA_LIMPEZA (02:00) até
+# 01:59 do dia seguinte, no horário de São Paulo: 01:30 de terça ainda é o
+# expediente de segunda. Tudo que fala em "dia" — painel, /brutos, API dos
+# agentes, retenção — usa ciclo_atual / inicio_ciclo / fim_ciclo, e nada mais.
+#
+# ATÉ A VERSÃO brand-refresh-1, às 2h a tabela `pix` era APAGADA inteira. Agora
+# às 2h nada some do banco: o painel comum filtra pelo ciclo, então a lista
+# zera sozinha na virada, e o dia anterior continua no /brutos (só o dono) e na
+# API dos agentes. O que roda às 2h é só a RETENÇÃO: apaga o que passou de
+# RETENCAO_DIAS ciclos (padrão 90; 0 = nunca), e o `ignorado` — que nem texto
+# tem — de RETENCAO_IGNORADO_DIAS (padrão 7; 0 = nunca).
+#
+# O `heartbeat` nunca entra na retenção: é status da ponte, não dado de cliente.
 #
 # São dois workers do gunicorn, logo esta rotina nasce duas vezes. Quem apaga é
 # decidido por um UPDATE condicional: o primeiro processo a marcar o ciclo leva,
-# o segundo enxerga rowcount 0 e não faz nada.
+# o segundo enxerga rowcount 0 e não faz nada. A chave continua `limpeza_pix`
+# pra um deploy não achar que o ciclo de hoje ainda não rodou.
 # --------------------------------------------------------------------------
 
-def ciclo_atual(agora=None) -> str:
-    """Dia do ciclo de limpeza vigente.
+def _como_data(dia) -> date:
+    return dia if isinstance(dia, date) else date.fromisoformat(dia)
+
+
+def ciclo_atual(momento=None) -> str:
+    """Dia do ciclo vigente, como 'AAAA-MM-DD'.
 
     Antes da hora de corte ainda se está no expediente do dia anterior: 01:00 de
-    terça pertence ao ciclo de segunda. É isso que impede a limpeza de rodar
-    duas vezes na mesma madrugada.
+    terça pertence ao ciclo de segunda. É isso também que impede a retenção de
+    rodar duas vezes na mesma madrugada.
     """
-    agora = agora or datetime.now(TZ)
-    ref = agora if agora.hour >= HORA_LIMPEZA else agora - timedelta(days=1)
+    momento = momento or relogio()
+    momento = momento.astimezone(TZ)
+    ref = momento if momento.hour >= HORA_LIMPEZA else momento - timedelta(days=1)
     return ref.date().isoformat()
 
 
+def inicio_ciclo(dia) -> datetime:
+    """Primeiro instante do ciclo `dia` (inclusive): dia às 02:00, São Paulo."""
+    d = _como_data(dia)
+    return datetime(d.year, d.month, d.day, HORA_LIMPEZA, tzinfo=TZ)
+
+
+def fim_ciclo(dia) -> datetime:
+    """Fim do ciclo `dia`, EXCLUSIVO: o dia seguinte às 02:00.
+
+    Exclusivo de propósito, e não "01:59:59": `recebido_em` tem microssegundo,
+    e um Pix às 01:59:59.5 cairia no vão entre um ciclo e o outro. Use sempre
+    `recebido_em >= inicio AND recebido_em < fim`.
+
+    Sobre comparar como TEXTO: `recebido_em` é gravado em isoformat com o mesmo
+    fuso fixo (-03:00), e o limite sai sem microssegundo ("...T02:00:00-03:00").
+    Na posição em que um tem ".123" e o outro "-03", o '.' vem depois do '-' na
+    tabela ASCII — então um instante com microssegundo ordena depois do limite
+    redondo, que é o certo. Os testes cobrem os dois formatos.
+    """
+    return inicio_ciclo(_como_data(dia) + timedelta(days=1))
+
+
+def ciclo_de(recebido_em: str) -> str:
+    """A qual ciclo pertence um `recebido_em` gravado."""
+    return ciclo_atual(datetime.fromisoformat(recebido_em))
+
+
+def ciclo_fechado(dia) -> bool:
+    return _como_data(dia) < _como_data(ciclo_atual())
+
+
 def limpar_historico():
-    """Apaga o histórico se o ciclo corrente ainda não foi limpo."""
+    """Retenção do ciclo corrente, se ainda não rodou. NÃO apaga o dia.
+
+    Devolve False quando outro worker (ou uma rodada anterior) já cuidou do
+    ciclo; True quando esta chamada foi a que rodou — tendo apagado algo ou não.
+    """
     ciclo = ciclo_atual()
+    dias = retencao_dias()
+    dias_ign = retencao_ignorado_dias()
     con = sqlite3.connect(DB_PATH, timeout=10)
     try:
         con.execute("PRAGMA busy_timeout=10000")
@@ -248,13 +356,37 @@ def limpar_historico():
         if cur.rowcount == 0:
             con.rollback()
             return False
-        apagados = con.execute("DELETE FROM pix").rowcount
+
+        apagados = apagados_ign = 0
+        corte = corte_ign = None
+        # Conta pelo CICLO, não por 24h corridas: com 90, fica o ciclo atual e
+        # os 90 anteriores inteiros, e o 91º anterior sai de uma vez às 2h.
+        if dias > 0:
+            corte = (_como_data(ciclo) - timedelta(days=dias)).isoformat()
+            apagados = con.execute(
+                "DELETE FROM pix WHERE recebido_em < ?",
+                (inicio_ciclo(corte).isoformat(),),
+            ).rowcount
+        if dias_ign > 0:
+            corte_ign = (_como_data(ciclo) - timedelta(days=dias_ign)).isoformat()
+            apagados_ign = con.execute(
+                "DELETE FROM pix WHERE status = 'ignorado' AND recebido_em < ?",
+                (inicio_ciclo(corte_ign).isoformat(),),
+            ).rowcount
         con.commit()
-        # VACUUM devolve as páginas liberadas ao sistema: sem ele os registros
-        # apagados continuariam legíveis dentro do arquivo .db.
-        con.isolation_level = None
-        con.execute("VACUUM")
-        log.info("limpeza do ciclo %s: %s registros apagados", ciclo, apagados)
+
+        if apagados or apagados_ign:
+            # VACUUM devolve as páginas liberadas ao sistema: sem ele os
+            # registros apagados continuariam legíveis dentro do arquivo .db.
+            con.isolation_level = None
+            con.execute("VACUUM")
+
+        log.info(
+            "retenção do ciclo %s: %s registros apagados (ciclos antes de %s), "
+            "%s ignorados apagados (antes de %s)",
+            ciclo, apagados, corte or "nenhum — guardar para sempre",
+            apagados_ign, corte_ign or "nenhum — guardar para sempre",
+        )
         return True
     finally:
         con.close()
@@ -262,18 +394,18 @@ def limpar_historico():
 
 def _loop_limpeza():
     # Na subida, cobre o ciclo perdido caso o container estivesse fora do ar às
-    # 2h — sem isso a limpeza daquele dia seria pulada em silêncio.
+    # 2h — sem isso a retenção daquele dia seria pulada em silêncio.
     while True:
         try:
             limpar_historico()
         except Exception:
-            log.exception("falha na limpeza automática")
+            log.exception("falha na retenção automática")
 
-        agora = datetime.now(TZ)
-        alvo = agora.replace(hour=HORA_LIMPEZA, minute=0, second=0, microsecond=0)
-        if alvo <= agora:
+        momento = relogio()
+        alvo = momento.replace(hour=HORA_LIMPEZA, minute=0, second=0, microsecond=0)
+        if alvo <= momento:
             alvo += timedelta(days=1)
-        time.sleep(max(60, (alvo - agora).total_seconds()))
+        time.sleep(max(60, (alvo - momento).total_seconds()))
 
 
 LIXO_NOME = re.compile(r"^(o\s+valor|valor|pix|voc[eê]|sua|seu)\b", re.I)
@@ -587,7 +719,7 @@ def registrar_ping(origem):
                -- COALESCE pra uma ponte antiga, que não manda versão nenhuma,
                -- não apagar o que a nova já tinha declarado.
                versao = COALESCE(excluded.versao, heartbeat.versao)""",
-        (origem, datetime.now(TZ).isoformat(), versao),
+        (origem, relogio().isoformat(), versao),
     )
     db.commit()
 
@@ -605,7 +737,7 @@ def ingest_pix():
         return jsonify(erro="texto vazio"), 400
 
     centavos, pagador, status, quando = parse(texto)
-    agora = datetime.now(TZ)
+    agora = relogio()
 
     # DEDUP — o e-mail do Nubank não traz identificador de transação nenhum, e a
     # chave é origem + valor + nome + horário. Decisão consciente, com o custo
@@ -764,7 +896,10 @@ def painel():
 @app.get("/api/pix")
 @exige_login
 def api_pix():
-    limite = (datetime.now(TZ) - timedelta(hours=24)).isoformat()
+    # SÓ O CICLO ATUAL, e não "últimas 24 h". É isto que faz a lista zerar às
+    # 2h sem apagar nada: o Pix de ontem continua no banco (no /brutos e na API
+    # dos agentes), só deixa de ser assunto do balcão.
+    limite = inicio_ciclo(ciclo_atual()).isoformat()
     db = get_db()
     # LISTA DE PERMISSÃO, não lista de exclusão — e agora ela é a fronteira que
     # separa o funcionário da correspondência do banco.
@@ -787,7 +922,7 @@ def api_pix():
     ).fetchall()
     pings = db.execute("SELECT origem, ultimo_ping FROM heartbeat").fetchall()
 
-    agora = datetime.now(TZ)
+    agora = relogio()
     pontes = []
     for p in pings:
         minutos = int((agora - datetime.fromisoformat(p["ultimo_ping"])).total_seconds() / 60)
@@ -833,9 +968,20 @@ def api_pix():
 @exige_login
 def conferir(pix_id):
     db = get_db()
+    # Só confere o que o painel MOSTRA: Pix do ciclo atual, com status da
+    # lista de permissão. Pix de ontem, suspeito ou id inventado → 404. Desde
+    # que o banco guarda meses, sem esta guarda qualquer sessão do tablet
+    # poderia marcar como conferido um Pix antigo só chutando o número.
+    existe = db.execute(
+        """SELECT 1 FROM pix
+           WHERE id = ? AND recebido_em >= ? AND status IN ('ok', 'sem_valor')""",
+        (pix_id, inicio_ciclo(ciclo_atual()).isoformat()),
+    ).fetchone()
+    if not existe:
+        return jsonify(erro="nao encontrado"), 404
     db.execute(
         "UPDATE pix SET conferido_em = ? WHERE id = ? AND conferido_em IS NULL",
-        (datetime.now(TZ).isoformat(), pix_id),
+        (relogio().isoformat(), pix_id),
     )
     db.commit()
     return jsonify(status="ok")
@@ -855,30 +1001,101 @@ def brutos_liberado() -> bool:
         quando = datetime.fromisoformat(marca)
     except ValueError:
         return False
-    return datetime.now(TZ) - quando < timedelta(minutes=VALIDADE_BRUTOS_MIN)
+    return relogio() - quando < timedelta(minutes=VALIDADE_BRUTOS_MIN)
 
 
-@app.route("/brutos", methods=["GET", "POST"])
-@exige_login
-def brutos():
-    """Notificações que o parser não reconheceu. Use para ajustar os regex."""
-    erro = None
-    if request.method == "POST":
-        if SENHA_BRUTOS and hmac.compare_digest(request.form.get("senha", ""), SENHA_BRUTOS):
-            session["brutos_em"] = datetime.now(TZ).isoformat()
-        else:
-            erro = "Senha incorreta."
+def _formata_valor(centavos):
+    """125,00 / 1.250,00 — o texto que o brasileiro lê. None se não há valor."""
+    if centavos is None:
+        return None
+    reais, cent = divmod(int(centavos), 100)
+    return f"{reais:,}".replace(",", ".") + f",{cent:02d}"
 
-    if not brutos_liberado():
-        return render_template(
-            "login.html",
-            erro=erro,
-            titulo="Notificações",
-            subtitulo="Área restrita — informe a senha de acesso",
-            botao="Desbloquear",
+
+def _pix_do_ciclo(db, de, ate, status=("ok", "sem_valor")):
+    """Linhas de um ou mais ciclos, por ordem de chegada. NUNCA lê texto_bruto
+    nem dedup_hash: o que não sai do banco não vaza por engano numa rota nova."""
+    marcas = ",".join("?" for _ in status)
+    return db.execute(
+        f"""SELECT id, valor_centavos, pagador, status, recebido_em,
+                   conferido_em, origem
+            FROM pix
+            WHERE recebido_em >= ? AND recebido_em < ? AND status IN ({marcas})
+            ORDER BY recebido_em, id""",
+        (inicio_ciclo(de).isoformat(), fim_ciclo(ate).isoformat(), *status),
+    ).fetchall()
+
+
+def _dia_do_parametro(texto, padrao: str) -> str:
+    """Dia escolhido no /brutos. Lixo ou futuro voltam pro padrão, em vez de
+    erro: é tela de gente, e a seta → no último dia não pode dar 500."""
+    try:
+        d = date.fromisoformat(texto or "")
+    except ValueError:
+        return padrao
+    return min(d, date.fromisoformat(ciclo_atual())).isoformat()
+
+
+# Excel trata célula que começa com = + - @ como fórmula. O pagador vem de
+# e-mail — qualquer um escolhe o próprio nome no banco — então um "=HYPERLINK(…)"
+# viraria link clicável na planilha do dono. O apóstrofo neutraliza.
+_FORMULA = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _celula(v) -> str:
+    v = "" if v is None else str(v)
+    return "'" + v if v.startswith(_FORMULA) else v
+
+
+def _resumo_dia(db, dia: str):
+    linhas = _pix_do_ciclo(db, dia, dia)
+    por_loja = {}
+    for codigo in ORIGENS:
+        por_loja[codigo] = {"nome": nome_origem(codigo), "qtd": 0, "soma": 0, "sem_valor": 0}
+    pix = []
+    for l in linhas:
+        origem = l["origem"] or ORIGEM_ANTIGA
+        t = por_loja.setdefault(
+            origem, {"nome": nome_origem(origem), "qtd": 0, "soma": 0, "sem_valor": 0}
         )
+        t["qtd"] += 1
+        if l["valor_centavos"] is None:
+            t["sem_valor"] += 1
+        else:
+            t["soma"] += l["valor_centavos"]
+        pix.append({
+            "hora": datetime.fromisoformat(l["recebido_em"]).strftime("%H:%M"),
+            "data": datetime.fromisoformat(l["recebido_em"]).strftime("%d/%m"),
+            "loja": nome_origem(origem),
+            "origem": origem,
+            "valor": _formata_valor(l["valor_centavos"]),
+            "pagador": l["pagador"] or "Não identificado",
+            "status": l["status"],
+            "conferido": (datetime.fromisoformat(l["conferido_em"]).strftime("%d/%m %H:%M")
+                          if l["conferido_em"] else None),
+        })
+    outros = db.execute(
+        """SELECT status, COUNT(*) AS n FROM pix
+           WHERE recebido_em >= ? AND recebido_em < ?
+             AND status NOT IN ('ok', 'sem_valor')
+           GROUP BY status""",
+        (inicio_ciclo(dia).isoformat(), fim_ciclo(dia).isoformat()),
+    ).fetchall()
+    return {
+        "pix": pix,
+        "por_loja": [
+            {**t, "soma_txt": _formata_valor(t["soma"])} for t in por_loja.values()
+        ],
+        "qtd": len(pix),
+        "soma_txt": _formata_valor(sum(t["soma"] for t in por_loja.values())),
+        "sem_conferir": sum(1 for p in pix if not p["conferido"]),
+        "sem_valor": sum(t["sem_valor"] for t in por_loja.values()),
+        "outros": {o["status"]: o["n"] for o in outros},
+    }
 
-    db = get_db()
+
+def _texto_nao_reconhecidos(db) -> str:
+    """A aba "Não reconhecidos": o mesmo conteúdo do /brutos de sempre."""
     # `ignorado` fica de fora: é a comunicação comum do banco, e o texto dela
     # nem foi gravado (veja TEXTO_NAO_GUARDADO). Listar dezenas dessas linhas
     # empurraria o `suspeito` de verdade pra fora do LIMIT 50 — e esta página
@@ -891,32 +1108,294 @@ def brutos():
     ).fetchall()
     # Contagem do ruído POR LOJA: são duas caixas de e-mail independentes, e
     # saber em qual delas o volume disparou é o que diz onde procurar.
+    #
+    # Do CICLO ATUAL, e não do banco inteiro: antes da retenção o banco só
+    # tinha o dia, e "3 em Vapor Store" queria dizer "hoje". Continua querendo.
     ruido = db.execute(
         """SELECT origem, COUNT(*) AS n FROM pix
-           WHERE status = 'ignorado' GROUP BY origem"""
+           WHERE status = 'ignorado' AND recebido_em >= ? GROUP BY origem""",
+        (inicio_ciclo(ciclo_atual()).isoformat(),),
     ).fetchall()
+    guardado = db.execute(
+        "SELECT COUNT(*) FROM pix WHERE status = 'ignorado'"
+    ).fetchone()[0]
 
     corpo = "\n\n".join(
         f"--- #{l['id']} | {nome_origem(l['origem'])} | {l['status']} | "
-        f"{l['recebido_em']} ---\n{l['texto_bruto']}"
+        f"ciclo {ciclo_de(l['recebido_em'])} | {l['recebido_em']} ---\n"
+        f"{l['texto_bruto']}"
         for l in linhas
     ) or "Nada pendente."
 
     resumo = ", ".join(f"{r['n']} em {nome_origem(r['origem'])}" for r in ruido) or "nenhuma"
+    dias_ign = retencao_ignorado_dias()
+    janela = f"nos últimos {dias_ign} dias" if dias_ign else "no total guardado"
     corpo += (
-        f"\n\n--- Comunicação comum do Nubank no período: {resumo} ---\n"
+        f"\n\n--- Comunicação comum do Nubank hoje (ciclo {ciclo_atual()}): {resumo} ---\n"
+        f"{guardado} {janela}.\n"
         "Texto não guardado. Se alguma delas for um comprovante, ela está "
         "inteira no Gmail em label:caixa-ruido — remova a etiqueta e a ponte "
         "reprocessa."
     )
+    return corpo
+
+
+@app.route("/brutos", methods=["GET", "POST"])
+@exige_login
+def brutos():
+    """Área do dono: Pix por dia (histórico) e notificações não reconhecidas.
+
+    Atrás da SENHA_BRUTOS, valendo VALIDADE_BRUTOS_MIN. É a única tela que
+    mostra ciclo fechado — o painel comum só vê o dia corrente."""
+    erro = None
+    if request.method == "POST":
+        if SENHA_BRUTOS and hmac.compare_digest(request.form.get("senha", ""), SENHA_BRUTOS):
+            session["brutos_em"] = relogio().isoformat()
+            # POST → GET: sem isto, F5 na página reenviaria a senha.
+            return redirect(url_for("brutos", **request.args.to_dict()))
+        erro = "Senha incorreta."
+
+    if not brutos_liberado():
+        return render_template(
+            "login.html",
+            erro=erro,
+            titulo="Notificações",
+            subtitulo="Área restrita — informe a senha de acesso",
+            botao="Desbloquear",
+        )
+
+    db = get_db()
+    hoje = ciclo_atual()
+    padrao = (date.fromisoformat(hoje) - timedelta(days=1)).isoformat()
+    dia = _dia_do_parametro(request.args.get("dia"), padrao)
+    aba = request.args.get("aba", "dia")
+    if aba not in ("dia", "naorec", "api"):
+        aba = "dia"
+    d = date.fromisoformat(dia)
+
     # escape() porque o texto vem de e-mail: o corpo é escolhido por quem
     # manda, e cair cru dentro do HTML deixaria um <script> de remetente
-    # qualquer rodar nesta página.
-    return (
-        "<pre style='white-space:pre-wrap;padding:24px;background:#111418;"
-        f"color:#fff;min-height:100vh;margin:0;font:13px/1.6 monospace'>"
-        f"{escape(corpo)}</pre>"
+    # qualquer rodar nesta página. Markup() só diz ao Jinja que JÁ foi escapado
+    # aqui — sem ele o texto sairia escapado duas vezes.
+    nao_reconhecidos = Markup(escape(_texto_nao_reconhecidos(db)))
+
+    return render_template(
+        "brutos.html",
+        aba=aba,
+        dia=dia,
+        dia_txt=d.strftime("%d/%m/%Y"),
+        anterior=(d - timedelta(days=1)).isoformat(),
+        seguinte=(d + timedelta(days=1)).isoformat() if dia < hoje else None,
+        aberto=dia == hoje,
+        resumo=_resumo_dia(db, dia),
+        nao_reconhecidos=nao_reconhecidos,
+        hora_corte=f"{HORA_LIMPEZA:02d}:00",
+        api_ligada=bool(_token_agente()),
     )
+
+
+@app.get("/brutos/csv")
+@exige_login
+def brutos_csv():
+    """CSV de um ciclo, pro Excel brasileiro abrir certo de primeira: BOM UTF-8
+    (sem ele, "João" vira "JoÃ£o") e `;` como separador (o `,` é o decimal)."""
+    if not brutos_liberado():
+        return redirect(url_for("brutos"))
+    hoje = ciclo_atual()
+    padrao = (date.fromisoformat(hoje) - timedelta(days=1)).isoformat()
+    dia = _dia_do_parametro(request.args.get("dia"), padrao)
+    linhas = _pix_do_ciclo(get_db(), dia, dia)
+
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";", lineterminator="\r\n")
+    w.writerow(["ciclo", "data", "hora", "loja", "valor", "pagador", "status", "conferido_em"])
+    for l in linhas:
+        quando = datetime.fromisoformat(l["recebido_em"])
+        conf = (datetime.fromisoformat(l["conferido_em"]).strftime("%d/%m/%Y %H:%M")
+                if l["conferido_em"] else "")
+        w.writerow([
+            dia, quando.strftime("%d/%m/%Y"), quando.strftime("%H:%M"),
+            _celula(nome_origem(l["origem"] or ORIGEM_ANTIGA)),
+            _formata_valor(l["valor_centavos"]) or "",
+            _celula(l["pagador"] or "Não identificado"),
+            l["status"], conf,
+        ])
+    return Response(
+        "﻿" + buf.getvalue(),
+        mimetype="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="pix-{dia}.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+# --------------------------------------------------------------------------
+# API dos agentes — somente leitura
+#
+# Os agentes cruzam os Pix do dia com o xFood e o CRM de madrugada. Contrato
+# completo em CONTRATO_PIX_AGENTE.md — mudou algo aqui, muda lá.
+#
+# O token é SÓ DE LEITURA e só serve aqui. Não é a mesma checagem do
+# /ingest: `origem_do_token` só conhece os tokens das pontes, e esta função só
+# conhece o dos agentes. Um não abre a porta do outro por construção, não por
+# cuidado.
+#
+# Só `Authorization: Bearer`: o Traefik do EasyPanel derruba header próprio
+# (veja o X-Ingest-Token em origem_do_token).
+# --------------------------------------------------------------------------
+
+def _token_agente() -> str:
+    """O token configurado, ou "" (API desligada).
+
+    Lido a cada chamada, e recusado se for igual ao de uma ponte: token
+    repetido faria a chave de leitura também gravar Pix (e vice-versa). Melhor
+    a API desligada e um erro no log do que essa porta aberta."""
+    tok = os.environ.get("AGENTE_PIX_TOKEN", "").strip()
+    if tok and any(tok == cfg["token"] for cfg in ORIGENS.values()):
+        log.error("AGENTE_PIX_TOKEN igual a um token de ponte — API dos agentes desligada")
+        return ""
+    return tok
+
+
+def _erro_api(msg, codigo):
+    return jsonify(erro=msg), codigo
+
+
+@app.get("/api/agente/pix")
+def api_agente_pix():
+    tok = _token_agente()
+    if not tok:
+        # 404, e não 401: API desligada é rota que não existe.
+        return _erro_api("nao encontrado", 404)
+
+    auth = request.headers.get("Authorization", "")
+    enviado = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    # bytes, não str: compare_digest recusa str com acento, e um header com
+    # lixo não pode virar 500.
+    if not enviado or not hmac.compare_digest(enviado.encode(), tok.encode()):
+        log.warning("api agente | 401 | %s", request.path)
+        return _erro_api("nao autorizado", 401)
+
+    hoje = date.fromisoformat(ciclo_atual())
+    args = request.args
+
+    # --- período --------------------------------------------------------
+    try:
+        if "dia" in args and ("de" in args or "ate" in args):
+            return _erro_api("use dia OU de/ate, não os dois", 400)
+        if "de" in args or "ate" in args:
+            if not (args.get("de") and args.get("ate")):
+                return _erro_api("de e ate vão juntos", 400)
+            de = date.fromisoformat(args["de"])
+            ate = date.fromisoformat(args["ate"])
+        elif args.get("dia"):
+            de = ate = date.fromisoformat(args["dia"])
+        else:
+            # Sem dia: o último ciclo FECHADO, que é o que conferência e
+            # fechamento usam.
+            de = ate = hoje - timedelta(days=1)
+    except ValueError:
+        return _erro_api("data inválida, use AAAA-MM-DD", 400)
+
+    if de > ate:
+        return _erro_api("de depois de ate", 400)
+    if ate > hoje:
+        return _erro_api("data no futuro", 400)
+    n_ciclos = (ate - de).days + 1
+    if n_ciclos > AGENTE_MAX_CICLOS:
+        return _erro_api(f"intervalo de até {AGENTE_MAX_CICLOS} ciclos", 400)
+
+    # --- status ---------------------------------------------------------
+    if args.get("status"):
+        status = tuple(dict.fromkeys(s.strip() for s in args["status"].split(",") if s.strip()))
+        if not status or any(s not in AGENTE_STATUS_PERMITIDOS for s in status):
+            return _erro_api(
+                "status aceitos: " + ",".join(AGENTE_STATUS_PERMITIDOS), 400
+            )
+    else:
+        status = AGENTE_STATUS_PADRAO
+
+    linhas = _pix_do_ciclo(get_db(), de, ate, status)
+    periodo = de.isoformat() if de == ate else f"{de.isoformat()}..{ate.isoformat()}"
+    if len(linhas) > AGENTE_MAX_LINHAS:
+        log.info("api agente | 400 grande | %s | %s linhas", periodo, len(linhas))
+        return _erro_api(
+            f"mais de {AGENTE_MAX_LINHAS} linhas; peça um intervalo menor", 400
+        )
+
+    def _novo_total():
+        return {"quantidade": 0, "soma_centavos": 0, "sem_valor": 0}
+
+    def _soma(t, l):
+        t["quantidade"] += 1
+        if l["valor_centavos"] is None:
+            t["sem_valor"] += 1
+        else:
+            t["soma_centavos"] += l["valor_centavos"]
+
+    geral = _novo_total()
+    por_origem = {c: {"origem_nome": nome_origem(c), **_novo_total()} for c in ORIGENS}
+    por_ciclo = {}
+    for i in range(n_ciclos):
+        c = (de + timedelta(days=i)).isoformat()
+        por_ciclo[c] = {
+            "ciclo": c,
+            "fechado": ciclo_fechado(c),
+            **_novo_total(),
+            "por_origem": {o: {"origem_nome": nome_origem(o), **_novo_total()} for o in ORIGENS},
+        }
+
+    pix = []
+    for l in linhas:
+        origem = l["origem"] or ORIGEM_ANTIGA
+        ciclo = ciclo_de(l["recebido_em"])
+        _soma(geral, l)
+        _soma(por_origem.setdefault(origem, {"origem_nome": nome_origem(origem), **_novo_total()}), l)
+        pc = por_ciclo[ciclo]
+        _soma(pc, l)
+        _soma(pc["por_origem"].setdefault(origem, {"origem_nome": nome_origem(origem), **_novo_total()}), l)
+        pix.append({
+            "id": l["id"],
+            "ciclo": ciclo,
+            "recebido_em": l["recebido_em"],
+            "hora": datetime.fromisoformat(l["recebido_em"]).strftime("%H:%M"),
+            "valor_centavos": l["valor_centavos"],
+            "valor": _formata_valor(l["valor_centavos"]),
+            "pagador": l["pagador"],
+            "status": l["status"],
+            "origem": origem,
+            "origem_nome": nome_origem(origem),
+            "conferido_em": l["conferido_em"],
+        })
+
+    def _com_texto(t):
+        return {**t, "soma": _formata_valor(t["soma_centavos"])}
+
+    resposta = {}
+    if de == ate:
+        resposta["dia"] = de.isoformat()
+    else:
+        resposta["de"], resposta["ate"] = de.isoformat(), ate.isoformat()
+    resposta.update(
+        # true só se TODOS os ciclos pedidos já fecharam.
+        fechado=all(pc["fechado"] for pc in por_ciclo.values()),
+        status=list(status),
+        gerado_em=relogio().isoformat(),
+        pix=pix,
+        totais={
+            "geral": _com_texto(geral),
+            "por_origem": {o: _com_texto(t) for o, t in por_origem.items()},
+            "por_ciclo": [
+                {**_com_texto({k: v for k, v in pc.items() if k != "por_origem"}),
+                 "por_origem": {o: _com_texto(t) for o, t in pc["por_origem"].items()}}
+                for pc in por_ciclo.values()
+            ],
+        },
+    )
+    log.info("api agente | 200 | %s | %s | status=%s | %s linhas",
+             request.path, periodo, ",".join(status), len(pix))
+    return jsonify(resposta)
 
 
 @app.get("/saude")
@@ -939,7 +1418,7 @@ def saude():
     vistas = {origem: versao for origem, versao in linhas}
     return jsonify(
         ok=True,
-        hora=datetime.now(TZ).isoformat(),
+        hora=relogio().isoformat(),
         versao=VERSAO,
         pontes={codigo: vistas.get(codigo) for codigo in ORIGENS},
     )
@@ -975,7 +1454,10 @@ def saude_headers():
 
 
 init_db()
-threading.Thread(target=_loop_limpeza, daemon=True).start()
+# PIX_SEM_LOOP=1 só nos testes: eles chamam a retenção na mão, com relógio
+# controlado, e uma thread de verdade correndo junto embaralharia o resultado.
+if os.environ.get("PIX_SEM_LOOP") != "1":
+    threading.Thread(target=_loop_limpeza, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
