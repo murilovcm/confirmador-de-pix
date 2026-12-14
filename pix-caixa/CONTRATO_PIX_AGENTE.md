@@ -4,8 +4,8 @@ API do **Coletor de Pix** (serviço `pix-dashboard`) para agentes que cruzam os
 Pix recebidos com o xFood e com o CRM. Ela só **lê**: não grava, não confere,
 não apaga.
 
-Versão do servidor que implementa este contrato: `reenvio-antigo-1` (aparece em
-`GET /saude`, campo `versao`).
+Versão do servidor que implementa este contrato: `dedup-id-1` (aparece em
+`GET /saude`, campo `versao`; 100% compatível com o contrato `ocultar-2h-1`).
 
 ---
 
@@ -197,10 +197,12 @@ painel ou das pontes.
 
 - **Não existe ID de transação do banco.** O Nubank não manda nenhum. Cruze
   por loja + valor + horário aproximado (tolerância de alguns minutos) + nome.
-- **Dois Pix iguais no mesmo minuto podem virar um só.** Mesmo pagador, mesmo
-  valor, mesma loja e mesmo minuto ficam numa linha só. Se o xFood tiver
-  duas vendas e a API uma, isso é sinal para um humano olhar o extrato, e não
-  erro do agente.
+- **Dois Pix iguais no mesmo minuto:** a partir de `dedup-id-1` com a ponte
+  `ponte-5`, a deduplicação usa o identificador único do e-mail (`Message-ID` /
+  UID do Gmail) ou E2E/ID do Pix no corpo quando existir, então dois Pix do
+  mesmo pagador, mesmo valor, mesma loja e mesmo minuto entram como **duas
+  linhas distintas**. A deduplicação antiga por minuto fica apenas como
+  fallback se uma ponte antiga não enviar ID.
 - **Esta API não é o extrato do banco.** É o que o coletor conseguiu ler dos
   e-mails. Divergência se resolve no extrato do Nubank de cada loja.
 - `suspeito` e `sem_valor` nunca são "dinheiro confirmado com valor". Reporte

@@ -30,4 +30,4 @@ def test_dedup_continua_igual(app_mod, client, relogio):
 
 def test_saude_mostra_versao_nova(client, app_mod):
     d = client.get("/saude").get_json()
-    assert d["ok"] is True and d["versao"] == app_mod.VERSAO == "reenvio-antigo-1"
+    assert d["ok"] is True and d["versao"] == app_mod.VERSAO == "dedup-id-1"

@@ -80,7 +80,7 @@ var ETIQUETA_RUIDO = 'caixa-ruido';
 // os dois lado a lado. Se `ponte` no /saude não bater com o valor daqui, o que
 // está rodando no Google é código velho — e é aí que se olha primeiro quando
 // um comprovante sumir.
-var VERSAO_PONTE = 'ponte-4';
+var VERSAO_PONTE = 'ponte-5';
 
 // Teto por rodada. Um pico de e-mail não pode fazer uma execução estourar o
 // tempo e ser morta no meio: o que sobrar vai na próxima, um minuto depois.
@@ -151,6 +151,26 @@ function texto_(msg) {
     .replace(/\n{3,}/g, '\n\n');
 }
 
+/**
+ * Extrai os identificadores únicos da mensagem para a deduplicação do coletor:
+ *   - gmailId: UID interno do Gmail (`msg.getId()`), sempre presente
+ *   - messageId: cabeçalho RFC `Message-ID`, único por envio SMTP
+ *
+ * Com eles, dois Pix idênticos (mesmo pagador, mesmo valor, mesma loja e mesmo
+ * minuto) chegam em dois e-mails diferentes e entram como duas linhas distintas.
+ */
+function idMensagem_(msg) {
+  var gmailId = '';
+  var messageId = '';
+  try {
+    gmailId = (msg.getId() || '').trim();
+  } catch (e) {}
+  try {
+    messageId = (msg.getHeader('Message-ID') || '').trim();
+  } catch (e) {}
+  return { gmailId: gmailId, messageId: messageId };
+}
+
 
 // --------------------------------------------------------------------------
 // Envio
@@ -179,12 +199,17 @@ function texto_(msg) {
  * hora de chegada, cada retentativa cairia num minuto diferente e o mesmo Pix
  * entraria duas vezes — o retry só é barato por causa disso.
  */
-function enviar_(corpo) {
-  // A versão vai na URL, e não num header: o Traefik do EasyPanel remove
-  // headers "X-" em requisição externa, e um marcador que some no caminho não
-  // serve pra provar nada.
+function enviar_(corpo, meta) {
+  // Versão e IDs da mensagem vão na URL, e não em headers "X-": o Traefik do
+  // EasyPanel remove headers "X-" em requisição externa.
   var url = propriedade_('CAIXA_URL') + '/ingest/pix?ponte=' +
             encodeURIComponent(VERSAO_PONTE);
+  if (meta && meta.gmailId) {
+    url += '&msg=' + encodeURIComponent(meta.gmailId);
+  }
+  if (meta && meta.messageId) {
+    url += '&message_id=' + encodeURIComponent(meta.messageId);
+  }
 
   var resp = UrlFetchApp.fetch(url, {
     method: 'post',
@@ -253,7 +278,7 @@ function coletar() {
     for (var j = 0; j < msgs.length; j++) {
       var status;
       try {
-        status = enviar_(texto_(msgs[j]));
+        status = enviar_(texto_(msgs[j]), idMensagem_(msgs[j]));
       } catch (e) {
         Logger.log('ERRO na mensagem: ' + e);
         status = 'erro';
@@ -330,13 +355,19 @@ function testarBusca() {
   }
 
   var msg = threads[0].getMessages()[0];
+  var ids = idMensagem_(msg);
   Logger.log('de: ' + msg.getFrom());
   Logger.log('assunto: ' + msg.getSubject());
+  Logger.log('id Gmail: ' + (ids.gmailId || 'NAO ACHOU'));
+  Logger.log('Message-ID: ' + (ids.messageId || 'NAO ACHOU'));
 
   var corpo = texto_(msg);
   // Mesma abertura do servidor: cobre "um Pix de" e "uma transferência de".
   var recebeu = /voc[eê]\s+recebeu\s+(?:um\s+pix|uma\s+transfer[eê]ncia)\s+de/i;
   var rotulo = /valor\s+recebido/i;
+  // Comprovante de saída (transferência enviada pelo titular) → ignorado.
+  var saidaAbertura = /(?:transfer[eê]ncia\s+realizada\b|(?:sua|a)\s+transfer[eê]ncia\s+para\b|o\s+valor\s+j[aá]\s+foi\s+enviado\b|pix\s+(?:enviado|realizado)\b|voc[eê]\s+(?:enviou|fez)\s+(?:um\s+pix|uma\s+transfer[eê]ncia)\b)/i;
+  var rotuloEnviado = /valor\s+enviado\b/i;
   // Terceiro sinal do servidor: a cifra colada no carimbo de hora. Não é
   // marcador da lista branca — sozinho ele só manda o e-mail pra revisão.
   var cartao = /R\$\s*[\d.,]+\s*\d{1,2}\s+\w{3,}\s+[àa]s\s+\d{1,2}:\d{2}/i;
@@ -361,20 +392,23 @@ function testarBusca() {
 
   var m1 = recebeu.test(corpo);
   var m2 = rotulo.test(corpo);
+  var eSaida = !m1 && !m2 && saidaAbertura.test(corpo) && rotuloEnviado.test(corpo);
 
   Logger.log('===== VEREDITO =====');
   Logger.log('tamanho do corpo: ' + corpo.length + ' caracteres');
   Logger.log('marcador 1 "recebeu um Pix / uma transferência de": ' +
              (m1 ? 'ACHOU' : 'NAO ACHOU'));
   Logger.log('marcador 2 "Valor recebido": ' + (m2 ? 'ACHOU' : 'NAO ACHOU'));
+  Logger.log('comprovante de saída ("Valor enviado"): ' +
+             (eSaida ? 'SIM (saída)' : 'NAO'));
   Logger.log('sinal 3 "R$ ... DD MMM às HH:MM": ' +
              (cartao.test(corpo) ? 'ACHOU' : 'NAO ACHOU'));
   Logger.log('pagador: ' + (nome ? nome[1] : 'NAO ACHOU'));
   Logger.log('valor que o servidor vai ler: ' +
              (lido ? 'R$ ' + lido[1] + (pago ? '  (pelo rótulo)' : '  (pelo cartão)')
                    : 'NAO ACHOU  <-- vira "Valor não lido" no painel'));
-  // O horario do proprio e-mail e a chave de dedup: sem ele, reenvio duplica.
-  Logger.log('horário do e-mail (chave de dedup): ' +
+  // O horario do proprio e-mail e o fallback de dedup quando nao ha ID unico.
+  Logger.log('horário do e-mail (fallback de dedup): ' +
              (lido && lido[2] ? lido[2] : 'NAO ACHOU'));
   Logger.log('valores R$ no texto: ' + (valores ? valores.join('  |  ') : 'nenhum'));
 
@@ -390,6 +424,9 @@ function testarBusca() {
                '"Valor não lido" no painel e vai pra ' + ETIQUETA_REVISAR +
                '. É o NUBANK_VALOR_RE do app.py que precisa de ajuste — olhe o ' +
                'que tem entre "Valor recebido" e "R$" no corpo abaixo.');
+  } else if (eSaida) {
+    Logger.log('--> Transferência enviada (saída). Etiqueta: ' + ETIQUETA_RUIDO +
+               '. Não entra no painel nem vira suspeito.');
   } else if (m1 || m2 || cartao.test(corpo)) {
     Logger.log('--> NAO vira Pix, mas tem cara de comprovante. Etiqueta: ' +
                ETIQUETA_REVISAR + '. Se ESTE e-mail for um Pix de verdade, ' +
@@ -421,7 +458,8 @@ function testarEnvio() {
     return;
   }
 
-  var status = enviar_(texto_(threads[0].getMessages()[0]));
+  var msg = threads[0].getMessages()[0];
+  var status = enviar_(texto_(msg), idMensagem_(msg));
 
   if (status === 'ok') Logger.log('OK — o Pix tem que estar no painel agora.');
   else if (status === 'duplicado') Logger.log('Já estava lá. A dedup funcionou.');

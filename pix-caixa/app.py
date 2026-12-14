@@ -121,7 +121,7 @@ AGENTE_STATUS_PADRAO = ("ok", "sem_valor")
 # Marcador de build — serve pra provar qual versão do código está rodando
 # no container. Bumpar a cada deploy que precise ser verificado.
 # TEMPORÁRIO: remover junto com /saude/headers quando o 401 estiver resolvido.
-VERSAO = "reenvio-antigo-1"
+VERSAO = "dedup-id-1"
 
 
 def relogio() -> datetime:
@@ -177,7 +177,11 @@ CREATE TABLE IF NOT EXISTS pix (
     conferido_por   TEXT,
     -- Qual loja recebeu. Vem do token que autenticou, nunca do corpo da
     -- requisicao. Ver ORIGENS.
-    origem          TEXT
+    origem          TEXT,
+    -- Identificador único externo (E2E/ID da transação, Message-ID ou UID do
+    -- Gmail). NULL em registros legados (pré-migração) ou quando a ponte não
+    -- envia ID. Índice único criado no init_db após o ALTER TABLE.
+    id_externo      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pix_recebido_em ON pix(recebido_em DESC);
 CREATE INDEX IF NOT EXISTS idx_pix_status ON pix(status);
@@ -247,6 +251,21 @@ def init_db():
         log.info("pix: coluna 'origem' adicionada")
     con.execute("UPDATE pix SET origem = ? WHERE origem IS NULL", (ORIGEM_ANTIGA,))
 
+    # Coluna do identificador único externo (E2E/ID do Pix, Message-ID ou UID
+    # do Gmail). Fica NULL nas linhas antigas, e o índice único parcial garante
+    # unicidade só onde existe ID sem tocar nas linhas legadas.
+    if "id_externo" not in {c[1] for c in con.execute("PRAGMA table_info(pix)")}:
+        try:
+            con.execute("ALTER TABLE pix ADD COLUMN id_externo TEXT")
+            log.info("pix: coluna 'id_externo' adicionada")
+        except sqlite3.OperationalError as e:
+            if "duplicate column name" not in str(e).lower():
+                raise
+    con.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_pix_id_externo
+           ON pix(id_externo) WHERE id_externo IS NOT NULL"""
+    )
+
     # A ponte antiga se chamava "email", de quando existia uma só. Renomear em
     # vez de deixar as duas: sem isso o painel mostraria uma ponte fantasma
     # envelhecendo pra sempre ao lado da real. Mesmo motivo do DELETE acima.
@@ -262,6 +281,7 @@ def init_db():
     con.execute("DELETE FROM heartbeat WHERE origem = 'email'")
     con.commit()
     reclassificar_reenvios_antigos(con)
+    reclassificar_saidas_suspeitas(con)
     con.close()
     log.info("banco pronto em %s", DB_PATH)
 
@@ -294,6 +314,137 @@ def reclassificar_reenvios_antigos(con):
     con.commit()
     log.info("reenvios antigos reclassificados: %s linha(s) %s", len(ids), ids[:50])
     return len(ids)
+
+
+def reclassificar_saidas_suspeitas(con):
+    """Uma vez só: tira de `suspeito` as transferências enviadas (`Valor Enviado`).
+
+    Antes de e_saida_nubank existir na triagem, toda transferência enviada pelo
+    titular caía em `suspeito` porque também traz o cartão `R$ ... DD MMM às HH:MM`.
+    Aqui ela vira `ignorado` e o texto é trocado por TEXTO_NAO_GUARDADO, sem
+    alterar `id` nem `dedup_hash` (evitando duplicata se a ponte reenviar).
+
+    Roda uma vez por banco (chave em `manutencao`); com dois workers, o
+    INSERT OR IGNORE decide quem faz.
+    """
+    cur = con.execute(
+        "INSERT OR IGNORE INTO manutencao (chave, ultima_execucao) VALUES (?, ?)",
+        ("reclassifica_saidas_1", relogio().isoformat()),
+    )
+    if cur.rowcount == 0:
+        con.rollback()
+        return 0
+    ids = []
+    for pid, texto in con.execute(
+        "SELECT id, texto_bruto FROM pix WHERE status = 'suspeito'"
+    ):
+        if e_saida_nubank(texto or ""):
+            ids.append(pid)
+    con.executemany(
+        "UPDATE pix SET status = 'ignorado', texto_bruto = ? WHERE id = ?",
+        [(TEXTO_NAO_GUARDADO, i) for i in ids],
+    )
+    con.commit()
+    log.info("saídas em suspeito reclassificadas para ignorado: %s linha(s) %s",
+             len(ids), ids[:50])
+    return len(ids)
+
+
+def reprocessar_suspeitos(con=None, desde_ciclo=None, aplicar=True):
+    """Reprocessa linhas `suspeito` no próprio registro, sem nunca duplicar.
+
+    Pode ser chamada em modo simulação (`aplicar=False`) ou aplicação
+    (`aplicar=True`), opcionalmente limitada a partir de um ciclo (`AAAA-MM-DD`).
+    Útil após ajustes de parser/triagem para atualizar registros já salvos no
+    SQLite sem criar linhas novas nem disparar duplicatas.
+    """
+    fechar = con is None
+    if con is None:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+    try:
+        sql = """SELECT id, origem, texto_bruto, recebido_em, dedup_hash, id_externo
+                 FROM pix WHERE status = 'suspeito'"""
+        params = []
+        if desde_ciclo:
+            sql += " AND recebido_em >= ?"
+            params.append(inicio_ciclo(desde_ciclo).isoformat())
+        sql += " ORDER BY id"
+
+        resumo = {
+            "analisados": 0,
+            "para_ignorado": [],
+            "para_ok": [],
+            "para_sem_valor": [],
+            "para_antigo": [],
+            "mantidos": [],
+            "pulados_duplicado": [],
+            "aplicado": bool(aplicar),
+        }
+
+        for pid, origem, texto, recebido_em, _, id_ext in con.execute(sql, params).fetchall():
+            resumo["analisados"] += 1
+            origem_efetiva = origem or ORIGEM_ANTIGA
+            bruto = texto or ""
+            centavos, pagador, novo_status, quando = parse(bruto)
+
+            if novo_status == "suspeito":
+                resumo["mantidos"].append(pid)
+                continue
+
+            if novo_status == "ignorado":
+                resumo["para_ignorado"].append(pid)
+                if aplicar:
+                    con.execute(
+                        "UPDATE pix SET status = 'ignorado', texto_bruto = ? WHERE id = ?",
+                        (TEXTO_NAO_GUARDADO, pid),
+                    )
+                continue
+
+            momento = datetime.fromisoformat(recebido_em)
+            status_final = (
+                "antigo" if e_reenvio_antigo(quando, momento) else novo_status
+            )
+
+            # Evita promover um suspeito legado se o mesmo Pix já existe como
+            # outra linha no banco (por exemplo, reenviado manualmente depois).
+            novo_hash_legado = None
+            if novo_status == "ok":
+                novo_hash_legado = hash_dedup_legado(
+                    origem_efetiva, bruto, "ok", centavos, pagador, quando, momento
+                )
+                if id_ext is None:
+                    ja = con.execute(
+                        "SELECT id FROM pix WHERE dedup_hash = ? AND id <> ?",
+                        (novo_hash_legado, pid),
+                    ).fetchone()
+                    if ja is not None:
+                        resumo["pulados_duplicado"].append(pid)
+                        continue
+
+            chave_resumo = f"para_{status_final}"
+            resumo[chave_resumo].append(pid)
+            if aplicar:
+                con.execute(
+                    """UPDATE pix
+                       SET valor_centavos = ?, pagador = ?, status = ?
+                       WHERE id = ?""",
+                    (centavos, pagador, status_final, pid),
+                )
+                if id_ext is None and novo_hash_legado:
+                    try:
+                        con.execute(
+                            "UPDATE pix SET dedup_hash = ? WHERE id = ?",
+                            (novo_hash_legado, pid),
+                        )
+                    except sqlite3.IntegrityError:
+                        pass
+
+        if aplicar:
+            con.commit()
+        return resumo
+    finally:
+        if fechar:
+            con.close()
 
 
 # --------------------------------------------------------------------------
@@ -685,6 +836,31 @@ def e_nubank(bruto: str) -> bool:
 # desaparece"; acertar a gaveta é só conforto.
 # --------------------------------------------------------------------------
 
+# Comprovante de transferência ENVIADA pelo titular (saída de dinheiro).
+# O e-mail de saída do Nubank também traz o cartão `R$ XX,XX / DD MMM às HH:MM`
+# (`NUBANK_CARTAO_VALOR`), o que fazia a triagem classificá-lo como `suspeito`
+# e gerar falsos positivos no /brutos, na etiqueta caixa-revisar e na API dos
+# agentes. Exige DOIS marcadores de saída + AUSÊNCIA dos marcadores de
+# recebimento pra nunca engolir um Pix recebido.
+NUBANK_SAIDA_ABERTURA = re.compile(
+    r"(?:transfer[eê]ncia\s+realizada\b"
+    r"|(?:sua|a)\s+transfer[eê]ncia\s+para\b"
+    r"|o\s+valor\s+j[aá]\s+foi\s+enviado\b"
+    r"|pix\s+(?:enviado|realizado)\b"
+    r"|voc[eê]\s+(?:enviou|fez)\s+(?:um\s+pix|uma\s+transfer[eê]ncia)\b)",
+    re.I,
+)
+NUBANK_ROTULO_ENVIADO = re.compile(r"valor\s+enviado\b", re.I)
+
+
+def e_saida_nubank(bruto: str) -> bool:
+    """True quando o e-mail é claramente comprovante de saída (transferência
+    enviada pelo próprio titular), e NÃO tem sinal de recebimento."""
+    if NUBANK_ABERTURA.search(bruto) or NUBANK_ROTULO_VALOR.search(bruto):
+        return False
+    return bool(NUBANK_SAIDA_ABERTURA.search(bruto) and NUBANK_ROTULO_ENVIADO.search(bruto))
+
+
 # NUBANK_CARTAO_VALOR está definido lá em cima, junto do parser: desde que ele
 # virou também o fallback de leitura do valor, uma segunda cópia aqui seria um
 # jeito de consertar um e esquecer o outro.
@@ -692,10 +868,13 @@ def e_nubank(bruto: str) -> bool:
 # Um sinal já basta pra mandar pra revisão. O limite é frouxo de propósito: os
 # três são específicos o bastante pra propaganda não acertar nenhum por acaso,
 # e o custo de um falso positivo é um e-mail a mais numa fila que você já olha.
+# Comprovante de saída (`e_saida_nubank`) sai antes como `ignorado`.
 SINAIS_COMPROVANTE = (NUBANK_ABERTURA, NUBANK_ROTULO_VALOR, NUBANK_CARTAO_VALOR)
 
 
 def triagem(bruto: str) -> str:
+    if e_saida_nubank(bruto):
+        return "ignorado"
     return "suspeito" if any(s.search(bruto) for s in SINAIS_COMPROVANTE) else "ignorado"
 
 
@@ -824,6 +1003,275 @@ def registrar_ping(origem):
     db.commit()
 
 
+# --------------------------------------------------------------------------
+# Identificadores únicos para deduplicação (E2E/ID do Pix e ID do e-mail)
+# --------------------------------------------------------------------------
+
+_URL_RE = re.compile(r"https?://\S+", re.I)
+
+# E2EID padrão BACEN do Pix: 'E' + 8 dígitos ISPB + 12 dígitos AAAAMMDDHHMM +
+# 11 alfanuméricos = 32 caracteres.
+NUBANK_E2E_RE = re.compile(r"\b(E\d{20}[A-Za-z0-9]{11})\b")
+
+# ID explícito de transação/E2E caso o banco passe a incluir no corpo.
+# Exige pelo menos 1 dígito no valor pra não casar palavras comuns.
+NUBANK_TX_ID_RE = re.compile(
+    r"(?:id\s+da\s+transa[cç][aã]o|id\s+do\s+pix|c[oó]digo\s+e2e|end[\s-]*to[\s-]*end(?:\s*id)?|e2eid)\b"
+    + _RUIDO_FORMATO + r"{0,40}"
+    r"(?P<id>(?:E\d{20}[A-Za-z0-9]{11}"
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|(?=[A-Za-z0-9\-]*\d)[A-Za-z0-9][A-Za-z0-9\-]{7,63}))\b",
+    re.I,
+)
+
+
+def extrair_id_transacao(bruto: str):
+    """Extrai E2EID do Pix ou ID da transação do corpo, se existir.
+
+    Remove URLs antes de buscar pra nunca confundir tokens de tracking
+    (SendGrid) com identificador da transação.
+    """
+    sem_urls = _URL_RE.sub(" ", bruto)
+    m = NUBANK_E2E_RE.search(sem_urls)
+    if m:
+        return m.group(1)
+    m = NUBANK_TX_ID_RE.search(sem_urls)
+    if m:
+        return m.group("id")
+    return None
+
+
+def _limpar_id_externo(valor):
+    if valor is None:
+        return None
+    v = re.sub(r"[\r\n\t\x00]+", "", str(valor)).strip().strip("<>").strip()
+    if not v or any(c.isspace() for c in v):
+        return None
+    return v[:200]
+
+
+def extrair_id_email():
+    """Identificador único do e-mail enviado pela ponte: (tipo, valor) ou (None, None).
+
+    Aceita querystring (padrão da ponte, já que o Traefik do EasyPanel remove
+    headers X-*), JSON ou form. Prefere o Message-ID RFC quando presente e usa
+    o UID do Gmail (`msg.getId()`) como alternativa garantida.
+    """
+    dados = request.get_json(silent=True)
+    if not isinstance(dados, dict):
+        dados = {}
+
+    for fonte in (request.args, dados, request.form):
+        mid = _limpar_id_externo(fonte.get("message_id"))
+        if mid:
+            return "msgid", mid
+
+    for fonte in (request.args, dados, request.form):
+        for chave in ("msg", "msg_id", "gmail_id", "uid"):
+            gid = _limpar_id_externo(fonte.get(chave))
+            if gid:
+                return "gmail", gid
+
+    return None, None
+
+
+def _hash_texto(chave: str) -> str:
+    return hashlib.sha256(chave.encode("utf-8")).hexdigest()
+
+
+def hash_dedup_legado(origem, texto, status, centavos, pagador, quando, agora) -> str:
+    """Chave histórica de dedup (`origem|valor|pagador|quando` ou `raw|origem|texto`).
+
+    Usada como fallback quando não há ID único do e-mail nem da transação, e na
+    migração para reconhecer registros antigos já gravados sem `id_externo`
+    evitando duplicatas.
+    """
+    if status == "ok":
+        referencia = quando or f"{agora:%Y%m%d%H%M}"
+        chave = f"{origem}|{centavos}|{(pagador or '').lower()}|{referencia}"
+    else:
+        chave = f"raw|{origem}|{texto}"
+    return _hash_texto(chave)
+
+
+def montar_id_externo(origem, texto, status_parse, email_tipo, email_id):
+    """Chave única externa: E2E/ID da transação > Message-ID > Gmail UID, ou None."""
+    if status_parse != "ignorado":
+        tx_id = extrair_id_transacao(texto)
+        if tx_id:
+            return f"tx|{origem}|{tx_id}"
+    if email_tipo and email_id:
+        return f"{email_tipo}|{origem}|{email_id}"
+    return None
+
+
+def _buscar_existente(db, id_externo, dedup, hash_legado, hash_raw, status_parse, agora):
+    """Encontra linha já gravada correspondente a esta entrega, ou None.
+
+    1. Com `id_externo`: busca primeiro pelo próprio `id_externo` / `dedup`.
+       Se não achar, procura UMA linha legada (`id_externo IS NULL`) com o
+       `hash_legado` (ou `hash_raw` se antes era suspeito/sem_valor/ignorado),
+       garantindo que e-mails já processados antes da migração não dupliquem
+       quando reenviados pela ponte nova — sem nunca colidir dois Pix novos
+       distintos (cada um já nasce com o próprio `id_externo`).
+    2. Sem `id_externo` (ponte antiga / fallback): mantém a dedup legada por
+       `dedup_hash`, e também localiza `hash_raw` pendente pra atualizar no lugar.
+    """
+    if id_externo:
+        linha = db.execute(
+            """SELECT id, status, recebido_em, id_externo FROM pix
+               WHERE id_externo = ? OR dedup_hash = ?""",
+            (id_externo, dedup),
+        ).fetchone()
+        if linha is not None:
+            return linha
+
+        candidata = db.execute(
+            """SELECT id, status, recebido_em, id_externo FROM pix
+               WHERE dedup_hash = ? AND id_externo IS NULL""",
+            (hash_legado,),
+        ).fetchone()
+        if candidata is not None:
+            if (status_parse != "ok"
+                    or abs((agora - datetime.fromisoformat(candidata["recebido_em"])).days) < 180):
+                return candidata
+
+        if status_parse in ("ok", "sem_valor"):
+            candidata = db.execute(
+                """SELECT id, status, recebido_em, id_externo FROM pix
+                   WHERE dedup_hash = ? AND id_externo IS NULL
+                     AND status IN ('suspeito', 'sem_valor', 'ignorado')""",
+                (hash_raw,),
+            ).fetchone()
+            if candidata is not None:
+                return candidata
+        return None
+
+    linha = db.execute(
+        "SELECT id, status, recebido_em, id_externo FROM pix WHERE dedup_hash = ?",
+        (hash_legado,),
+    ).fetchone()
+    if linha is not None:
+        return linha
+
+    if status_parse in ("ok", "sem_valor"):
+        return db.execute(
+            """SELECT id, status, recebido_em, id_externo FROM pix
+               WHERE dedup_hash = ?
+                 AND status IN ('suspeito', 'sem_valor', 'ignorado')""",
+            (hash_raw,),
+        ).fetchone()
+    return None
+
+
+def _resolver_existente(db, linha, origem, texto, status_parse, centavos,
+                        pagador, quando, agora, id_externo, hash_legado):
+    """Trata entrega que casou com uma linha já gravada no banco.
+
+    Retorna uma resposta Flask `(Response, status_code)`, ou `None` no caso
+    raro de outro worker ter reivindicado a linha legada com outro `id_externo`
+    entre a busca e a atualização (sinal de que esta entrega é um novo Pix).
+    """
+    if id_externo and linha["id_externo"] is None:
+        try:
+            cur = db.execute(
+                "UPDATE pix SET id_externo = ? WHERE id = ? AND id_externo IS NULL",
+                (id_externo, linha["id"]),
+            )
+            db.commit()
+        except sqlite3.IntegrityError:
+            db.rollback()
+            outra = db.execute(
+                "SELECT id, status, recebido_em, id_externo FROM pix WHERE id_externo = ?",
+                (id_externo,),
+            ).fetchone()
+            if outra is not None:
+                linha = outra
+        else:
+            if cur.rowcount == 0:
+                return None
+
+    # Duplicado ou reprocessamento também prova que a ponte está viva.
+    registrar_ping(origem)
+    anterior = linha["status"]
+
+    # `antigo` responde como Pix já lançado: pra ponte, é caixa-enviado. O
+    # status cru mandaria a conversa pra caixa-revisar.
+    if anterior == "antigo":
+        return jsonify(status="duplicado", antigo=True), 200
+
+    if anterior == "ok":
+        log.warning("duplicado descartado | %s | %s | %s | %s",
+                    origem, centavos, pagador, quando)
+        return jsonify(status="duplicado"), 200
+
+    # Reprocessamento honesto: se o parser agora consegue ler (ou limpar saída)
+    # um registro que antes ficou em suspeito / sem_valor / ignorado, atualiza
+    # a própria linha no lugar sem duplicar.
+    if status_parse == "ok":
+        recebido_orig = datetime.fromisoformat(linha["recebido_em"])
+        status_final = "antigo" if e_reenvio_antigo(quando, recebido_orig) else "ok"
+        db.execute(
+            """UPDATE pix
+               SET valor_centavos = ?, pagador = ?, status = ?, texto_bruto = ?
+               WHERE id = ?""",
+            (centavos, pagador, status_final, texto[:4000], linha["id"]),
+        )
+        if not id_externo:
+            try:
+                db.execute(
+                    "UPDATE pix SET dedup_hash = ? WHERE id = ?",
+                    (hash_legado, linha["id"]),
+                )
+            except sqlite3.IntegrityError:
+                pass
+        db.commit()
+        log.info("pix reclassificado %s -> %s | #%s | %s | %s | %s",
+                 anterior, status_final, linha["id"], origem, centavos, pagador)
+        if status_final == "antigo":
+            return jsonify(status="duplicado", antigo=True), 200
+        if ciclo_de(linha["recebido_em"]) == ciclo_atual(agora):
+            avisar_n8n({
+                "id": linha["id"],
+                "valor_centavos": centavos,
+                "valor_reais": round(centavos / 100, 2),
+                "pagador": pagador,
+                "recebido_em": linha["recebido_em"],
+                "hora": recebido_orig.strftime("%H:%M"),
+                "canal": "nubank",
+                "origem": origem,
+                "origem_nome": nome_origem(origem),
+            })
+        return jsonify(status="ok", valor=centavos, pagador=pagador), 200
+
+    if status_parse == "sem_valor" and anterior in ("suspeito", "ignorado"):
+        recebido_orig = datetime.fromisoformat(linha["recebido_em"])
+        status_final = "antigo" if e_reenvio_antigo(quando, recebido_orig) else "sem_valor"
+        db.execute(
+            """UPDATE pix
+               SET valor_centavos = NULL, pagador = NULL, status = ?, texto_bruto = ?
+               WHERE id = ?""",
+            (status_final, texto[:4000], linha["id"]),
+        )
+        db.commit()
+        if status_final == "antigo":
+            return jsonify(status="duplicado", antigo=True), 200
+        return jsonify(status="sem_valor", valor=None, pagador=None), 200
+
+    if anterior == "suspeito" and status_parse == "ignorado":
+        db.execute(
+            "UPDATE pix SET status = 'ignorado', texto_bruto = ? WHERE id = ?",
+            (TEXTO_NAO_GUARDADO, linha["id"]),
+        )
+        db.commit()
+        log.info("[%s] suspeito #%s reclassificado para ignorado no reenvio",
+                 origem, linha["id"])
+        return jsonify(status="ignorado", duplicado=True), 200
+
+    log.info("[%s] reenvio de e-mail %s — continua fora do painel", origem, anterior)
+    return jsonify(status=anterior, duplicado=True), 200
+
+
 @app.post("/ingest/pix")
 def ingest_pix():
     # `origem` sai daqui e atravessa a função inteira. Não existe outro jeito de
@@ -836,43 +1284,33 @@ def ingest_pix():
     if not texto:
         return jsonify(erro="texto vazio"), 400
 
-    centavos, pagador, status, quando = parse(texto)
+    centavos, pagador, status_parse, quando = parse(texto)
     agora = relogio()
+    email_tipo, email_id = extrair_id_email()
+    id_externo = montar_id_externo(origem, texto, status_parse, email_tipo, email_id)
 
     # Comprovante de ontem reenviado (ver e_reenvio_antigo). A chave de dedup
-    # continua a de um Pix normal: se a linha original existir, cai no
-    # IntegrityError lá embaixo como sempre; se não existir, entra como
-    # `antigo` e nunca chega no painel.
-    antigo = status in ("ok", "sem_valor") and e_reenvio_antigo(quando, agora)
+    # continua a de um Pix normal: se a linha original existir, resolve nela
+    # como duplicado; se não existir, entra como `antigo` e nunca chega no painel.
+    antigo = status_parse in ("ok", "sem_valor") and e_reenvio_antigo(quando, agora)
 
-    # DEDUP — o e-mail do Nubank não traz identificador de transação nenhum, e a
-    # chave é origem + valor + nome + horário. Decisão consciente, com o custo
-    # anotado nos Limites do README: dois Pix do MESMO pagador, MESMO valor e
-    # MESMO minuto viram uma linha só, e o segundo é descartado.
+    # DEDUP — prioridade:
+    #   1. E2E/ID da transação no corpo do e-mail (`tx|<origem>|<id>`)
+    #   2. Identificador único do e-mail enviado pela ponte: RFC `Message-ID`
+    #      (`msgid|<origem>|<id>`) ou UID do Gmail (`gmail|<origem>|<id>`)
+    #   3. Fallback legado (`origem|valor|pagador|quando` ou `raw|origem|texto`)
+    #      apenas quando nenhum ID único existe.
     #
-    # A ORIGEM entra na chave, e não é detalhe: são duas contas Nubank
-    # independentes, cada uma com a sua clientela. R$ 100 do "João" às 14h32 na
-    # Vapor e R$ 100 do "João" às 14h32 na Royal são dois Pix de verdade, e sem
-    # a origem na chave o segundo seria descartado em silêncio — some do painel
-    # e deixa só uma linha de log. É o pior modo de falha que este sistema tem,
-    # e com duas lojas ele deixaria de ser raro.
-    #
-    # O horário usado é o que o E-MAIL declara, não o instante em que ele
-    # chegou aqui. Isso não é detalhe: a ponte reenvia o e-mail quando o POST
-    # falha, e como ela roda de minuto em minuto, `agora` mudaria entre a
-    # primeira tentativa e a segunda — a chave mudaria junto e o mesmo Pix
-    # entraria duas vezes. Com o horário do e-mail, a chave é a mesma sempre.
-    #
-    # `agora` só entra se o e-mail vier sem horário legível, e aí volta o risco
-    # de duplicata no reenvio — é o menos ruim entre não deduplicar nada.
-    if status == "ok":
-        referencia = quando or f"{agora:%Y%m%d%H%M}"
-        chave = f"{origem}|{centavos}|{(pagador or '').lower()}|{referencia}"
-    else:
-        chave = f"raw|{origem}|{texto}"
-    dedup = hashlib.sha256(chave.encode("utf-8")).hexdigest()
-    if antigo:
-        status = "antigo"
+    # Com (1) ou (2), dois Pix do mesmo pagador, mesmo valor, mesma loja e mesmo
+    # minuto entram como duas linhas distintas. Na migração, registros já salvos
+    # com `id_externo IS NULL` são reconhecidos pelo `hash_legado` e vinculados
+    # ao `id_externo` na primeira entrega da ponte nova, evitando duplicatas.
+    hash_legado = hash_dedup_legado(
+        origem, texto, status_parse, centavos, pagador, quando, agora
+    )
+    hash_raw = _hash_texto(f"raw|{origem}|{texto}")
+    dedup = _hash_texto(id_externo) if id_externo else hash_legado
+    status = "antigo" if antigo else status_parse
 
     # A chave de dedup acima foi calculada com o texto INTEIRO; o que muda aqui
     # é só o que fica gravado. Guardar menos não faz o mesmo e-mail entrar duas
@@ -880,53 +1318,42 @@ def ingest_pix():
     guardado = TEXTO_NAO_GUARDADO if status == "ignorado" else texto[:4000]
 
     db = get_db()
+    existente = _buscar_existente(
+        db, id_externo, dedup, hash_legado, hash_raw, status_parse, agora
+    )
+    if existente is not None:
+        resp = _resolver_existente(
+            db, existente, origem, texto, status_parse, centavos, pagador,
+            quando, agora, id_externo, hash_legado,
+        )
+        if resp is not None:
+            return resp
+
     try:
         cur = db.execute(
             """INSERT INTO pix (valor_centavos, pagador, texto_bruto, status,
-                                dedup_hash, recebido_em, origem)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (centavos, pagador, guardado, status, dedup, agora.isoformat(), origem),
+                                dedup_hash, recebido_em, origem, id_externo)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (centavos, pagador, guardado, status, dedup, agora.isoformat(),
+             origem, id_externo),
         )
         db.commit()
         novo_id = cur.lastrowid
     except sqlite3.IntegrityError:
-        # Duplicado também prova que a ponte está viva.
-        registrar_ping(origem)
-
-        # Devolve o status que a linha JÁ TEM, e não um "duplicado" genérico.
-        #
-        # A diferença é a que faz o reprocessamento funcionar. O jeito de
-        # reprocessar um e-mail é remover a etiqueta dele no Gmail; a ponte
-        # reenvia, e o texto é idêntico, então a chave de dedup bate e cai
-        # aqui. Respondendo "duplicado", a ponte etiquetava como
-        # `caixa-enviado` — ou seja, você tirava a etiqueta pra reprocessar
-        # depois de mexer no regex, o regex ainda não pegava, e o e-mail era
-        # marcado como RESOLVIDO. Sumia da fila sem nunca ter virado Pix.
-        #
-        # Com o status real de volta, um e-mail que continua sem ser
-        # reconhecido continua na fila de revisão, quantas vezes for preciso.
+        db.rollback()
         linha = db.execute(
-            "SELECT status FROM pix WHERE dedup_hash = ?", (dedup,)
+            """SELECT id, status, recebido_em, id_externo FROM pix
+               WHERE id_externo = ? OR dedup_hash = ?""",
+            (id_externo, dedup),
         ).fetchone()
-        anterior = linha["status"] if linha else "ok"
-
-        # `antigo` responde como Pix já lançado: pra ponte, é caixa-enviado. O
-        # status cru mandaria a conversa pra caixa-revisar.
-        if anterior == "antigo":
-            return jsonify(status="duplicado", antigo=True), 200
-
-        if anterior != "ok":
-            log.info("[%s] reenvio de e-mail %s — continua fora do painel",
-                     origem, anterior)
-            return jsonify(status=anterior, duplicado=True), 200
-
-        # Sem identificador de transação, "duplicado" é um palpite: quase sempre
-        # é o mesmo e-mail reenviado, mas pode ser um Pix real do mesmo pagador,
-        # mesmo valor e mesmo minuto sendo descartado. Fica no log com valor e
-        # nome pra dar o que conferir quando o fechamento não bater — é o único
-        # rastro que esse caso deixa.
-        log.warning("duplicado descartado | %s | %s | %s | %s",
-                    origem, centavos, pagador, quando)
+        if linha is not None:
+            resp = _resolver_existente(
+                db, linha, origem, texto, status_parse, centavos, pagador,
+                quando, agora, id_externo, hash_legado,
+            )
+            if resp is not None:
+                return resp
+        registrar_ping(origem)
         return jsonify(status="duplicado"), 200
 
     # O relógio do painel anda a cada e-mail que chega, e só. Não existe ping

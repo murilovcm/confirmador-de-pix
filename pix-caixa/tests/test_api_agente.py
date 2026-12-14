@@ -192,3 +192,35 @@ def test_log_nao_tem_token(app_mod, api, caplog):
     assert "api agente | 200 | /api/agente/pix | 2026-12-09" in texto
     assert "1 linhas" in texto
     assert TOKEN_AGENTE not in texto and "errado-xyz" not in texto
+
+
+def test_contrato_inalterado_com_id_externo_e_dois_pix_mesmo_minuto(app_mod, api, client, relogio):
+    """Compatibilidade 100% com o contrato ocultar-2h-1: id_externo nunca vaza,
+    campos permanecem idênticos e dois Pix iguais no mesmo minuto vêm como 2 linhas."""
+    relogio.ir(sp(2026, 12, 9, 14, 30))
+    texto = comprovante("CARLOS PEREIRA", "50,00")
+    assert ingerir(client, texto, msg="gm-1", message_id="<m1@sendgrid.net>").get_json()["status"] == "ok"
+    assert ingerir(client, texto, msg="gm-2", message_id="<m2@sendgrid.net>").get_json()["status"] == "ok"
+
+    relogio.ir(sp(2026, 12, 10, 15, 0))
+    r = api()
+    assert r.status_code == 200
+    bruto_json = r.get_data(as_text=True)
+    assert "id_externo" not in bruto_json
+    assert "m1@sendgrid.net" not in bruto_json
+    assert "gm-1" not in bruto_json
+
+    d = r.get_json()
+    assert set(d) == {"dia", "fechado", "status", "gerado_em", "pix", "totais"}
+    assert len(d["pix"]) == 2
+    assert d["pix"][0]["id"] != d["pix"][1]["id"]
+    for p in d["pix"]:
+        assert set(p) == {
+            "id", "ciclo", "recebido_em", "hora", "valor_centavos", "valor",
+            "pagador", "status", "origem", "origem_nome", "conferido_em",
+        }
+        assert p["valor_centavos"] == 5000 and p["valor"] == "50,00"
+        assert p["pagador"] == "CARLOS PEREIRA"
+    assert d["totais"]["geral"] == {
+        "quantidade": 2, "soma_centavos": 10000, "sem_valor": 0, "soma": "100,00",
+    }

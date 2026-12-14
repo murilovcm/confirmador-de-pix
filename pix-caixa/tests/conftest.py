@@ -108,9 +108,10 @@ def comprovante(nome="ANA SOUZA", valor="12,34", quando=None):
     )
 
 
-def ingerir(client, texto, token="tok-vapor"):
+def ingerir(client, texto, token="tok-vapor", **params):
     return client.post(
         "/ingest/pix",
+        query_string=params or None,
         data=texto.encode("utf-8"),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "text/plain"},
     )

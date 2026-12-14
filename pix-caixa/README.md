@@ -655,12 +655,21 @@ branca frouxa, um e-mail de marketing viraria Pix falso no painel.
 Como a ponte manda **tudo** que o Nubank escreve, o que fica de fora da lista
 branca ainda precisa ser separado — senão a fila de revisão vira caixa de
 entrada. São dois destinos, e a diferença é só se o texto tem cara de
-comprovante:
+comprovante **de recebimento**:
 
 | Status | Quando | Etiqueta | Aparece no painel |
 |---|---|---|---|
-| `suspeito` | Acertou **pelo menos um** dos três sinais | `caixa-revisar` | Não |
-| `ignorado` | Não acertou nenhum | `caixa-ruido` | Não |
+| `suspeito` | Acertou **pelo menos um** dos três sinais e **não** é transferência enviada | `caixa-revisar` | Não |
+| `ignorado` | Comunicação comum **ou transferência enviada (`Valor Enviado`)** | `caixa-ruido` | Não |
+
+Comprovantes de transferência **enviada** pelo próprio titular (*"Transferência
+realizada com sucesso"* / *"Transferência realizada para outra conta do Nubank"*
+com `*Valor Enviado:*`) também trazem o cartão `R$ XX,XX` + `DD MMM às HH:MM`.
+Por isso `e_saida_nubank` exige dois marcadores de saída **e** a ausência dos
+marcadores de recebimento (`Você recebeu...` e `Valor recebido`), mandando-os
+para `ignorado` (`caixa-ruido`, sem guardar texto bruto) em vez de gerar falsos
+positivos em `suspeito`. Na primeira subida da versão `dedup-id-1`, as saídas
+que já tinham caído em `suspeito` são reclassificadas uma vez para `ignorado`.
 
 E um terceiro, para comprovante **reconhecido** que chegou fora de hora:
 
@@ -773,31 +782,35 @@ Valor e horário saem do **mesmo match**, nos dois caminhos. Separados, uma
 próxima mexida do Nubank poderia quebrar só um dos dois e o painel mostraria
 valor certo com horário de outro e-mail — e o horário é a chave de dedup.
 
-### Dedup: não existe identificador de transação
+### Dedup: ID único do e-mail / transação (com fallback legado)
 
-**O e-mail do Nubank não traz nenhum ID de transação.** Foi procurado no fonte
-cru inteiro: tem valor, nome, data e hora, e nada mais. Não há UUID, número de
-comprovante ou protocolo.
+O e-mail atual do Nubank não traz E2EID nem número de comprovante no corpo.
+Antes da `ponte-5` / `dedup-id-1`, a chave era `loja + valor + nome + horário`,
+o que descartava um segundo Pix idêntico (mesmo pagador, mesmo valor, mesma
+loja e mesmo minuto).
 
-A chave, então, é `loja + valor + nome + horário`. E o horário usado é **o que o
-próprio e-mail declara** (`05 AGO às 18:51`), não o instante em que ele chegou
-no coletor. Essa distinção não é preciosismo:
+Agora a deduplicação segue esta prioridade:
 
-A ponte reenvia o e-mail quando o POST falha, e ela roda de minuto em minuto. Se
-a chave usasse a hora de chegada, a primeira tentativa e a retentativa cairiam
-em minutos diferentes, a chave mudaria junto e **o mesmo Pix entraria duas
-vezes**. Com o horário do e-mail, a chave é a mesma sempre — é isso que torna o
-retry seguro.
+1. **E2E / ID da transação no corpo** (`tx|<origem>|<id>`), caso o banco passe
+   a incluir um E2EID BACEN (`E...` de 32 caracteres) ou `ID da transação`.
+2. **Identificador único do e-mail** enviado pela `ponte-5` na URL: cabeçalho
+   RFC `Message-ID` (`msgid|<origem>|<message_id>`) ou, se ausente, UID do
+   Gmail (`gmail|<origem>|<msg.getId()>`).
+3. **Fallback legado** (`loja + valor + nome + horário` para `ok`;
+   `raw|loja|texto` nos demais status), usado apenas quando nenhum ID único
+   existe (por exemplo, ponte antiga ou teste manual via `curl`).
 
-O horário de chegada só entra se o e-mail vier sem horário legível. Aí volta o
-risco de duplicata no reenvio, o que ainda é melhor que não deduplicar nada.
+**Migração sem duplicar histórico:** linhas antigas gravadas antes da `dedup-id-1`
+têm `id_externo = NULL` e o `dedup_hash` legado. Quando a `ponte-5` reenvia um
+e-mail já processado antes da migração, o servidor encontra a linha legada sem
+`id_externo`, vincula o novo `id_externo` a ela e responde `duplicado` — sem
+criar linha nova. Já dois Pix novos idênticos no mesmo minuto chegam com
+`Message-ID` / UID distintos e entram como duas linhas separadas.
 
-**A loja entra na chave, e isso importa mais do que parece.** São duas contas
-Nubank independentes, cada uma com a sua clientela: R$ 100 do "João" às 14h32 na
-Vapor e R$ 100 do "João" às 14h32 na Royal são **dois Pix de verdade**. Sem a
-loja na chave o segundo seria descartado em silêncio — sumiria do painel
-deixando só uma linha de log. É o pior modo de falha deste sistema, e com duas
-lojas ele deixaria de ser raro.
+O horário usado no fallback continua sendo **o que o próprio e-mail declara**
+(`05 AGO às 18:51`), não o instante em que ele chegou no coletor, para que
+retentativas da ponte antiga não dupliquem. E a **loja (`origem`)** continua
+entrando em todas as chaves: são duas contas Nubank independentes.
 
 O custo dessa escolha está nos *Limites conhecidos*, e é real. Leia.
 
@@ -905,39 +918,13 @@ que fica verde e vira âmbar depois de `LIMITE_HEARTBEAT_MIN`. Isso evita alarme
 falso — mas significa que uma ponte morta é discreta. Se ninguém olhar a linha,
 ninguém percebe.
 
-**Dois Pix iguais no mesmo minuto viram uma linha só.** Este é o limite mais
-importante da lista, e ele é consequência direta de o e-mail do Nubank não
-trazer identificador de transação nenhum. Testado:
-
-| Cenário | Resultado |
-|---|---|
-| Clientes **diferentes**, R$ 100 cada, mesmo minuto | duas linhas |
-| Mesmo cliente, R$ 100, minutos diferentes | duas linhas |
-| **Lojas diferentes**, mesmo cliente, R$ 100, mesmo minuto | duas linhas |
-| O mesmo e-mail reenviado pela ponte | uma linha (correto) |
-| **Mesma loja, mesmo cliente, R$ 100 duas vezes, no mesmo minuto** | **uma linha — o segundo é descartado** |
-
-O nome do pagador salva a maioria dos casos, e a loja salva o resto: dois
-clientes diferentes pagando o mesmo valor no mesmo minuto continuam sendo duas
-linhas, e o mesmo nome em lojas diferentes também. O que não se separa é o
-**mesmo** pagador repetindo o **mesmo** valor dentro do **mesmo** minuto **na
-mesma loja**.
-
-Quando isso acontece, o Pix descartado deixa um aviso no log do container:
-
-```
-duplicado descartado | murilo-vaporstore | 10000 | ANA SOUZA | 05 AGO às 18:51
-```
-
-Esse log é o único rastro. No painel não aparece nada — nem erro, nem alerta.
-É por isso que a conferência diária importa mais neste canal do que importava
-nos anteriores.
-
-**A saída, se um dia isso doer:** o Apps Script manda o identificador da
-mensagem do Gmail (`msg.getId()`) como `?msg=<id>` na URL, e o `ingest_pix` usa
-`gmail|<id>` como chave antes de cair no `valor + nome + horário`. Como o Nubank
-manda um e-mail por Pix, um e-mail passa a ser um Pix — e o problema desaparece
-por completo. São cerca de quatro linhas no servidor e uma no script.
+**Dois Pix iguais no mesmo minuto (resolvido com `ponte-5` + `dedup-id-1`).**
+Com a `ponte-5` enviando `msg` (`msg.getId()`) e `message_id` (RFC `Message-ID`),
+cada e-mail do Nubank vira um registro independente mesmo quando o mesmo cliente
+envia o mesmo valor duas vezes no mesmo minuto na mesma loja. O limite antigo
+(colisão no mesmo minuto) só permanece ativo como fallback enquanto alguma conta
+ainda rodar ponte antiga (`ponte-4` ou anterior) sem enviar ID. Confira em
+`/saude` que as duas lojas estão em `ponte-5`.
 
 **O som não distingue loja, e isso foi escolhido.** Todo tablet apita por Pix de
 qualquer loja, e qualquer funcionário confere Pix de qualquer loja. No balcão da
