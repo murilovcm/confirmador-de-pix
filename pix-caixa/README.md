@@ -869,6 +869,98 @@ Ele é guardado e fica visível, mas não aparece como Pix confirmado no painel.
 
 ---
 
+## 10. Worker IMAP IDLE (Pix em segundos)
+
+O Apps Script (seção 4) roda de 1 em 1 minuto. Para o Pix do Nubank aparecer no
+painel em **segundos**, o repositório traz o `imap_worker.py`: um worker em
+Python que mantém uma conexão **IMAP IDLE** aberta por conta Gmail e envia os
+e-mails pro `/ingest/pix` assim que eles chegam.
+
+**Ele convive com o Apps Script sem duplicar nada:**
+
+- Escuta a pasta **"Todos os e-mails"** localizada pela flag special-use
+  `\All` (funciona em português, inglês ou qualquer idioma da conta), não só a
+  `INBOX`.
+- Lê em modo somente leitura (`readonly=True` + `BODY.PEEK`): **não marca como
+  lido** e **não mexe em etiquetas** — as etiquetas `caixa-enviado`,
+  `caixa-revisar` e `caixa-ruido` continuam sendo do Apps Script.
+- Envia o mesmo `Message-ID` e o `X-GM-MSGID` em hexadecimal minúsculo (igual
+  ao `msg.getId()` do Apps Script). Quando o Apps Script ou a conta backup
+  reenvia o mesmo e-mail segundos depois, o servidor devolve `duplicado` e o
+  painel fica com uma linha só.
+- Roda uma thread por conta, renova o IDLE a cada ~25 min e reconecta com
+  backoff se a rede oscilar. Conta sem variável preenchida é pulada com aviso
+  no log, sem derrubar as demais.
+
+### 10.1. Como gerar a senha de app do Gmail
+
+O Gmail não aceita a senha normal da conta via IMAP — é obrigatório usar uma
+**Senha de app** (16 letras), gerada separadamente em **cada** conta Google
+(`vapor`, `vaporreserva`, `royal`, `royalreserva`):
+
+1. Acesse [myaccount.google.com](https://myaccount.google.com) logado na conta
+   Gmail desejada → **Segurança**.
+2. Ative a **Verificação em duas etapas** (2FA). O Google só libera senhas de
+   app depois que o 2FA está ligado.
+3. Na barra de busca da Conta Google, procure por **"Senhas de app"** (ou abra
+   direto [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)).
+4. Informe um nome (ex.: `pix-caixa-imap`) e clique em **Criar**.
+5. Copie os 16 caracteres gerados (o worker remove espaços automaticamente se
+   você colar no formato `aaaa bbbb cccc dddd`) e guarde na variável
+   `IMAP_<NOME>_SENHA` correspondente.
+6. No Gmail dessa conta, confira em **Configurações → Ver todas as
+   configurações → Encaminhamento e POP/IMAP** que o **IMAP está ativado**, e
+   em **Marcadores** que **"Todos os e-mails"** está com **Mostrar em IMAP**
+   marcado.
+
+### 10.2. Subir o serviço no EasyPanel
+
+Crie um **segundo serviço** no mesmo projeto do EasyPanel, apontando pro mesmo
+repositório:
+
+- **Serviço:** App
+- **Builder:** **Dockerfile** (o **mesmo `Dockerfile`** do coletor web)
+- **Comando (Start Command):** `python imap_worker.py`
+- **Domínio:** **sem domínio** (o worker só faz conexões de saída; não expõe
+  HTTP)
+- **Volume:** **não precisa** (o banco continua no serviço web em `/data`)
+
+#### Variáveis de ambiente do worker
+
+```
+CAIXA_URL=https://caixa.seudominio.com
+IMAP_CONTAS=vapor,vaporreserva,royal,royalreserva
+
+IMAP_VAPOR_USER=vapor@gmail.com
+IMAP_VAPOR_SENHA=<senha de app da conta vapor>
+IMAP_VAPOR_TOKEN=<mesmo valor de INGEST_TOKEN (Vapor Store)>
+
+IMAP_VAPORRESERVA_USER=vaporreserva@gmail.com
+IMAP_VAPORRESERVA_SENHA=<senha de app da conta vaporreserva>
+IMAP_VAPORRESERVA_TOKEN=<mesmo valor de INGEST_TOKEN (Vapor Store)>
+
+IMAP_ROYAL_USER=royal@gmail.com
+IMAP_ROYAL_SENHA=<senha de app da conta royal>
+IMAP_ROYAL_TOKEN=<mesmo valor de INGEST_TOKEN_ROYAL (Royal / Pods Ilha)>
+
+IMAP_ROYALRESERVA_USER=royalreserva@gmail.com
+IMAP_ROYALRESERVA_SENHA=<senha de app da conta royalreserva>
+IMAP_ROYALRESERVA_TOKEN=<mesmo valor de INGEST_TOKEN_ROYAL (Royal / Pods Ilha)>
+```
+
+- `vapor` e `vaporreserva` usam o mesmo token da origem `murilo-vaporstore`
+  (`INGEST_TOKEN`).
+- `royal` e `royalreserva` usam o mesmo token da origem `matheus-royal-podsilha`
+  (`INGEST_TOKEN_ROYAL`).
+- Se quiser subir primeiro só uma ou duas contas, deixe as outras vazias (ou
+  remova-as de `IMAP_CONTAS`): qualquer conta incompleta é pulada com aviso no
+  log sem afetar as demais.
+- Os logs saem direto em `stdout` com horário, nome da conta e status
+  (`ok`, `duplicado`, `sem_valor`, `suspeito`, `ignorado`), sem nunca registrar
+  senhas ou tokens.
+
+---
+
 ## Limites conhecidos
 
 **Não é fonte de verdade.** É tela de conferência. O rodapé instrui a conferir no
